@@ -1,0 +1,16 @@
+{
+  "name": "vaijunto-besu",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Contratos inteligentes e scripts de implantação do VAIJUNTO na Hyperledger Besu",
+  "scripts": {
+    "compile": "hardhat compile",
+    "deploy:besu": "hardhat run scripts/deploy.js --network besu"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-ethers": "3.1.4",
+    "ethers": "6.15.0",
+    "hardhat": "2.30.0",
+    "dotenv": "16.4.7"
+  }
+}

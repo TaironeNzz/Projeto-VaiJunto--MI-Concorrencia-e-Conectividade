@@ -11,7 +11,7 @@
 #   testes/         teste_consorcio.py
 #
 # Uso rapido:
-#   make deps          instala as dependencias (gcc, make, libsodium, libmicrohttpd, GTK3, Python, curl e TeX Live)
+#   make deps          instala as dependencias (gcc, make, libmicrohttpd, GTK3, Python, curl e TeX Live)
 #   make               compila servidor, cliente, motorista (e interface, se houver GTK3)
 #
 # Consorcio SEM Docker (3 empresas como processos locais, cada uma com disco proprio em run/empresaN):
@@ -41,12 +41,13 @@ SRC_DIR    = src
 CONS_DIR   = src/Consorcio
 CJSON_DIR  = cJSON
 GRAFO_DIR  = GrafoMapa
+BLOCKCHAIN_DIR = src/Blockchain
 BIN_DIR    = bin
 RUN_DIR    = run
 DOCKER_DIR = DockerFile
 
 # -I evita ter que alterar os #include dos fontes (grafomapa.c inclui consorcio.h; servidor.c inclui grafomapa.h...)
-INCLUDES = -I$(CJSON_DIR) -I$(GRAFO_DIR) -I$(SRC_DIR) -I$(CONS_DIR)
+INCLUDES = -I$(CJSON_DIR) -I$(GRAFO_DIR) -I$(SRC_DIR) -I$(CONS_DIR) -I$(BLOCKCHAIN_DIR)
 
 CJSON_SRC = $(CJSON_DIR)/cJSON.c
 GRAFO_SRC = $(GRAFO_DIR)/grafomapa.c
@@ -82,7 +83,7 @@ THREADS    ?= 24
 PY         ?= python3
 SIM_EMPRESAS = 1=127.0.0.1:17001:18001,2=127.0.0.1:17002:18002,3=127.0.0.1:17003:18003
 
-.PHONY: all deps dependencias dirs clean distclean help docker-build docker-up docker-down docker-kill docker-start \
+.PHONY: all deps dependencias dirs clean distclean help docker-build docker-up docker-down docker-kill docker-start blockchain-client \
         run-servidor run-cliente run-motorista run-interface run-empresa1 run-empresa2 run-empresa3 \
         cluster-up cluster-down cluster-status cluster-logs cluster-kill cluster-start \
         simulador teste teste-docker relatorio
@@ -107,6 +108,12 @@ $(BIN_DIR)/motorista: $(MOTORISTA_SRC) $(CJSON_SRC) $(HEADERS) | $(BIN_DIR)
 $(BIN_DIR)/interface: $(INTERFACE_SRC) $(CJSON_SRC) $(HEADERS) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c,$^) -o $@ $$(pkg-config --cflags --libs gtk+-3.0) -lm
 
+
+# Compila o cliente JSON-RPC Besu como objeto independente. O servidor principal só
+# deve ser ligado a este módulo quando os endereços/carteiras Ethereum forem integrados.
+blockchain-client: | $(BIN_DIR)
+	$(CC) $(CFLAGS) -std=c11 $(INCLUDES) $$(pkg-config --cflags libcurl) -c $(BLOCKCHAIN_DIR)/besu_client.c -o $(BIN_DIR)/besu_client.o
+
 # Instala as dependencias conforme o gerenciador de pacotes da distribuicao
 dependencias: deps
 
@@ -114,15 +121,15 @@ deps:
 	@if command -v apt-get >/dev/null 2>&1; then \
 		echo ">> Debian/Ubuntu"; \
 		sudo apt-get update && \
-		sudo apt-get install -y build-essential pkg-config libsodium-dev libmicrohttpd-dev libgtk-3-dev python3 curl texlive-latex-extra texlive-pictures texlive-fonts-recommended; \
+		sudo apt-get install -y build-essential pkg-config libmicrohttpd-dev libcurl4-openssl-dev libgtk-3-dev python3 curl texlive-latex-extra texlive-pictures texlive-fonts-recommended; \
 	elif command -v dnf >/dev/null 2>&1; then \
 		echo ">> Fedora/RHEL"; \
-		sudo dnf install -y gcc make pkgconf-pkg-config libsodium-devel libmicrohttpd-devel gtk3-devel python3 curl texlive-scheme-medium; \
+		sudo dnf install -y gcc make pkgconf-pkg-config libmicrohttpd-devel libcurl-devel gtk3-devel python3 curl texlive-scheme-medium; \
 	elif command -v pacman >/dev/null 2>&1; then \
 		echo ">> Arch"; \
-		sudo pacman -S --needed --noconfirm base-devel pkgconf libsodium libmicrohttpd gtk3 python curl texlive-most; \
+		sudo pacman -S --needed --noconfirm base-devel pkgconf libmicrohttpd curl gtk3 python texlive-most; \
 	else \
-		echo "Gerenciador de pacotes nao suportado. Instale manualmente: gcc, make, pkg-config, libsodium (dev), libmicrohttpd (dev), GTK3 (dev), python3, curl e TeX Live."; \
+		echo "Gerenciador de pacotes nao suportado. Instale manualmente: gcc, make, pkg-config, libmicrohttpd (dev), libcurl (dev), GTK3 (dev), python3, curl e TeX Live."; \
 		exit 1; \
 	fi
 	@echo ">> Dependencias instaladas. (Docker e opcional: https://docs.docker.com/engine/install/)"
@@ -239,6 +246,7 @@ distclean: clean
 help:
 	@echo "Compilar:   make deps | make | make clean | make distclean"
 	@echo "Local:      make run-servidor | run-cliente | run-motorista | run-interface"
+	@echo "Blockchain: make blockchain-client (cliente JSON-RPC Besu; requer libcurl-dev)"
 	@echo "Cluster:    make cluster-up | cluster-status | cluster-logs | cluster-down | cluster-kill EMPRESA=2 | cluster-start EMPRESA=2"
 	@echo "            make run-empresa1 | run-empresa2 | run-empresa3   (um terminal por empresa)"
 	@echo "Docker:     make docker-build | docker-up | docker-down | docker-kill EMPRESA=2 | docker-start EMPRESA=2"
