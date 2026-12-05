@@ -186,3 +186,70 @@
 [2026-10-31 14:17:25] [INFO] Busca de trechos feito pelo motorista: marcelo@gmail.com
 [2026-10-31 14:17:47] [INFO] Trecho ID 11 cadastrado por Marcelo (Feira_de_Santana -> Salvador)
 [2026-10-31 14:17:52] [INFO] Busca de trechos feito pelo motorista: marcelo@gmail.com
+[2026-11-29 17:36:54] [INFO] Empresa 1 | 0 par(es) no consorcio | wait-die=1500ms prepare-timeout=5000ms in-doubt=3000ms lease=30000ms
+[2026-11-29 17:36:54] [INFO] Recuperacao (participante): 0 registro(s) refeito(s), 0 em duvida (PREPARED), 0 bloqueio(s) orfao(s) liberado(s)
+[2026-11-29 17:36:54] [INFO] Recuperacao (coordenador): 0 transacao(oes) sem decisao abortada(s), 0 decisao(oes) a retransmitir
+[2026-11-29 17:36:54] [INFO] API REST entre servidores iniciada na porta 8080
+[2026-11-29 17:36:54] [INFO] Servidor iniciado na porta 65432
+[2026-11-29 17:37:58] [INFO] Novo dispositivo conectado. Socket ID: 7
+[2026-11-29 17:42:49] [INFO] Novo cliente cadastrado - Nome: teste1 | Email: teste1@gmail.com
+[2026-11-29 17:45:07] [INFO] Dispositivo desconectado. Socket ID: 7
+[2026-11-29 17:46:04] [INFO] Novo dispositivo conectado. Socket ID: 6
+[2026-11-29 17:46:22] [INFO] Cliente logado - Nome: teste1 | Email: teste1@gmail.com
+[2026-11-29 17:48:59] [INFO] Novo dispositivo conectado. Socket ID: 7
+[2026-11-29 17:50:03] [INFO] Novo motorista cadastrado - Nome: moto | Email: moto1@gmail.com
+[2026-11-29 17:50:44] [INFO] Dispositivo desconectado. Socket ID: 7
+[2026-11-29 17:50:56] [INFO] Novo dispositivo conectado. Socket ID: 8
+[2026-11-29 17:51:18] [INFO] Motorista logado - Nome: moto | Email: moto1@gmail.com
+[2026-11-29 17:52:06] [INFO] Motorista logado - Nome: moto | Email: moto1@gmail.com
+[2026-11-29 17:52:19] [INFO] Motorista logado - Nome: moto | Email: moto1@gmail.com
+[2026-11-29 17:53:10] [INFO] Novo motorista cadastrado - Nome: moto2 | Email: moto2@gmail.com
+[2026-11-29 17:53:21] [INFO] Motorista logado - Nome: moto2 | Email: moto2@gmail.com
+[2026-11-29 17:53:27] [INFO] Dispositivo desconectado. Socket ID: 8
+[2026-11-29 18:04:14] [INFO] Novo dispositivo conectado. Socket ID: 7
+[2026-11-29 18:04:30] [INFO] Motorista logado - Nome: moto | Email: moto1@gmail.com
+[2026-11-29 18:04:48] [INFO] Motorista logado - Nome: moto2 | Email: moto2@gmail.com
+[2026-11-29 18:04:51] [INFO] Dispositivo desconectado. Socket ID: 7
+[2026-11-29 18:08:53] [INFO] Dispositivo desconectado. Socket ID: 6
+[2026-11-29 18:23:49] [INFO] Novo dispositivo conectado. Socket ID: 8
+[2026-11-29 18:24:02] [INFO] Motorista logado - Nome: moto | Email: moto1@gmail.com
+[2026-11-29 18:24:08] [INFO] Dispositivo desconectado. Socket ID: 8
+[2026-11-29 18:27:39] [INFO] Novo dispositivo conectado. Socket ID: 6
+[2026-11-29 18:27:53] [INFO] Motorista logado - Nome: moto | Email: moto1@gmail.com
+[2026-11-29 18:28:01] [INFO] Dispositivo desconectado. Socket ID: 6
+[2026-11-29 18:29:48] [INFO] Novo dispositivo conectado. Socket ID: 7
+[2026-11-29 18:30:00] [INFO] Motorista logado - Nome: moto | Email: moto1@gmail.com
+[2026-11-29 18:30:18] [INFO] Dispositivo desconectado. Socket ID: 7
+[2026-11-29 18:31:42] [INFO] Novo dispositivo conectado. Socket ID: 6
+[2026-11-29 18:32:05] [WARN] Falha de autenticação para o email: moto1@gmail.com
+[2026-11-29 18:32:13] [INFO] Motorista logado - Nome: moto | Email: moto1@gmail.com
+[2026-11-29 18:32:49] [INFO] Trecho ID 12 cadastrado por moto (Santa_Barbara -> Feira_de_Santana)
+[2026-11-29 18:32:51] [INFO] Busca de trechos feito pelo motorista: moto1@gmail.com
+[2026-11-29 18:32:56] [INFO] Dispositivo desconectado. Socket ID: 6
+[2026-11-29 18:34:13] [INFO] Novo dispositivo conectado. Socket ID: 7
+[2026-11-29 18:34:26] [INFO] Motorista logado - Nome: moto | Email: moto1@gmail.com
+[2026-11-29 18:34:33] [INFO] Busca de trechos feito pelo motorista: moto1@gmail.com
+[2026-11-29 19:15:16] [INFO] Empresa 1 | 0 par(es) no consorcio | wait-die=1500ms prepare-timeout=5000ms in-doubt=3000ms lease=30000ms
+[2026-11-29 19:15:16] [INFO] Recuperacao (participante): 0 registro(s) refeito(s), 0 em duvida (PREPARED), 0 bloqueio(s) orfao(s) liberado(s)
+[2026-11-29 19:15:16] [INFO] Recuperacao (coordenador): 0 transacao(oes) sem decisao abortada(s), 0 decisao(oes) a retransmitir
+[2026-11-29 19:15:16] [INFO] API REST entre servidores iniciada na porta 8080
+[2026-11-29 19:15:16] [INFO] Servidor iniciado na porta 65432
+[2026-11-29 19:16:12] [INFO] Novo dispositivo conectado. Socket ID: 6
+[2026-11-29 19:16:28] [INFO] Motorista logado - Nome: moto2 | Email: moto2@gmail.com
+[2026-11-29 19:16:38] [INFO] Busca de trechos feito pelo motorista: moto2@gmail.com
+[2026-11-29 19:16:39] [INFO] Busca de trechos feito pelo motorista: moto2@gmail.com
+[2026-11-29 19:16:46] [INFO] Busca de trechos feito pelo motorista: moto2@gmail.com
+[2026-11-29 19:16:54] [INFO] Motorista logado - Nome: moto2 | Email: moto2@gmail.com
+[2026-11-29 19:17:02] [INFO] Busca de trechos feito pelo motorista: moto2@gmail.com
+[2026-11-29 19:17:11] [INFO] Busca de trechos feito pelo motorista: moto2@gmail.com
+[2026-11-29 19:17:13] [INFO] Busca de trechos feito pelo motorista: moto2@gmail.com
+[2026-11-29 19:17:32] [INFO] Motorista logado - Nome: moto | Email: moto1@gmail.com
+[2026-11-29 19:17:44] [INFO] Busca de trechos feito pelo motorista: moto1@gmail.com
+[2026-11-29 19:17:46] [INFO] Busca de trechos feito pelo motorista: moto1@gmail.com
+[2026-11-29 19:17:54] [INFO] Busca de trechos feito pelo motorista: moto1@gmail.com
+[2026-11-29 19:18:08] [INFO] Trecho ID 12 cancelado pelo motorista moto1@gmail.com; 0 transacao(oes) de itinerario coordenadas
+[2026-11-29 19:18:13] [INFO] Busca de trechos feito pelo motorista: moto1@gmail.com
+[2026-11-29 19:18:15] [INFO] Busca de trechos feito pelo motorista: moto1@gmail.com
+[2026-11-29 19:18:24] [INFO] Busca de trechos feito pelo motorista: moto1@gmail.com
+[2026-11-29 19:18:27] [INFO] Busca de trechos feito pelo motorista: moto1@gmail.com
+[2026-11-29 19:18:38] [INFO] Dispositivo desconectado. Socket ID: 6

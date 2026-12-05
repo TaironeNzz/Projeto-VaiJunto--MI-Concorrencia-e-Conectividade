@@ -5,7 +5,13 @@
   "description": "Contratos inteligentes e scripts de implantação do VAIJUNTO na Hyperledger Besu",
   "scripts": {
     "compile": "hardhat compile",
-    "deploy:besu": "hardhat run scripts/deploy.js --network besu"
+    "deploy:besu": "hardhat run scripts/deploy.js --network besu",
+    "test:contratos": "node contracts-test/registro_escrow_reputacao.test.js",
+    "test:abi": "make bin/teste_vjabi && node testes/teste_vjabi.js ./bin/teste_vjabi",
+    "test:e2e": "bash testes/e2e_blockchain.sh",
+    "auditar": "node scripts/auditar.js",
+    "test:rede": "bash testes/teste_rede_besu.sh",
+    "verificar:nos": "node besu-rede/verificar-nos.js"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-ethers": "3.1.4",

@@ -11,6 +11,7 @@ x-servidor: &servidor
     context: .
     dockerfile: DockerFile/DockerFile.Servidor
   restart: "no"            # a queda precisa poder ser provocada pelo tutor e revertida manualmente
+  extra_hosts: ["host.docker.internal:host-gateway"]   # BESU_RPC_URL=http://host.docker.internal:8545 (nó Besu do próprio computador)
   environment: &env
     MODO_TESTE: "${MODO_TESTE:-0}"     # 1 = expõe campos de auditoria (usado pelo teste automatizado)
     # parâmetros de tempo (vazio = padrão do servidor; o teste automatizado os reduz para terminar rápido)
@@ -21,6 +22,16 @@ x-servidor: &servidor
     PREPARED_TIMEOUT_MS: "${PREPARED_TIMEOUT_MS:-}"
     ESPERA_CONFLITO_MS: "${ESPERA_CONFLITO_MS:-}"
     TEST_PAUSE_BEFORE_DECISION_MS: "${TEST_PAUSE_BEFORE_DECISION_MS:-0}"
+    VAIJUNTO_BESU_ENABLED: "${VAIJUNTO_BESU_ENABLED:-0}"
+    BESU_RPC_URL: "${BESU_RPC_URL:-}"
+    BESU_CHAIN_ID: "${BESU_CHAIN_ID:-}"
+    BESU_ESCROW_ADDRESS: "${BESU_ESCROW_ADDRESS:-}"
+    VAIJUNTO_TOKEN_ADDRESS: "${VAIJUNTO_TOKEN_ADDRESS:-}"
+    VAIJUNTO_REGISTRO_ADDRESS: "${VAIJUNTO_REGISTRO_ADDRESS:-}"
+    VAIJUNTO_REPUTACAO_ADDRESS: "${VAIJUNTO_REPUTACAO_ADDRESS:-}"
+    EMPRESA_PRIVATE_KEY: "${EMPRESA_PRIVATE_KEY:-}"
+    TZ_OFFSET_HORAS: "${TZ_OFFSET_HORAS:--3}"
+    BESU_RECEIPT_TIMEOUT_MS: "${BESU_RECEIPT_TIMEOUT_MS:-8000}"
 
 services:
   empresa1:
@@ -62,13 +73,17 @@ services:
     profiles: ["clientes"]
     stdin_open: true
     tty: true
+    volumes: ["cliente-carteiras:/app/carteiras"]
   motorista:
     build: { context: ., dockerfile: DockerFile/DockerFile.Motorista }
     profiles: ["clientes"]
     stdin_open: true
     tty: true
+    volumes: ["motorista-carteiras:/app/carteiras"]
 
 volumes:
   empresa1-dados:
   empresa2-dados:
   empresa3-dados:
+  cliente-carteiras:
+  motorista-carteiras:

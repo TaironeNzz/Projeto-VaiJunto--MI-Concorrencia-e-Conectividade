@@ -10,10 +10,127 @@
 #include <unistd.h>
 #include <netdb.h>
 #include <signal.h>
+#include <termios.h>
+#include <strings.h>
+#include <openssl/crypto.h>
 #include "formatos.h"
+#include "carteira.h"
+#include "vjabi.h"
+#include "vjcliente.h"
+#include <openssl/rand.h>
 
 #define PORT 65432
 #define LIMITE_RESPOSTA (16u * 1024u * 1024u)   //teto de segurança para uma resposta (16 MiB)
+
+/* Senha da carteira local: diferente da senha de login e nunca enviada ao servidor. */
+static int lerSenhaCarteiraOculta(const char *prompt, char *saida, size_t capacidade) {
+    struct termios antigo, novo;
+    int ch;
+    if (!saida || capacidade < 2) return 0;
+    printf("%s", prompt);
+    fflush(stdout);
+    if (tcgetattr(STDIN_FILENO, &antigo) != 0) return 0;
+    novo = antigo;
+    novo.c_lflag &= (tcflag_t)~ECHO;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &novo) != 0) return 0;
+    char *r = fgets(saida, (int)capacidade, stdin);
+    (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &antigo);
+    printf("\n");
+    if (!r) { saida[0] = '\0'; return 0; }
+    size_t n = strcspn(saida, "\r\n");
+    if (saida[n] == '\0' && n == capacidade - 1) {
+        while ((ch = getchar()) != '\n' && ch != EOF) { }
+        saida[0] = '\0';
+        return 0;
+    }
+    saida[n] = '\0';
+    return n >= 10;
+}
+
+static int prepararCarteiraCadastro(const char *papel, const char *email,
+                                    carteira *wallet, char *caminho, size_t cap) {
+    char senha_wallet[129] = {0};
+    char confirmacao[129] = {0};
+    int ok = 0;
+    int ch;
+
+    if (!carteira_caminho_local(papel, email, caminho, cap)) {
+        printf("ERRO: nao foi possivel preparar o diretorio da carteira local.\n");
+        goto fim;
+    }
+    if (access(caminho, F_OK) == 0) {
+        printf("ERRO: ja existe uma carteira local para este email. Use login ou recupere a carteira existente.\n");
+        goto fim;
+    }
+    while ((ch = getchar()) != '\n' && ch != EOF) { }
+    if (!lerSenhaCarteiraOculta("Crie uma senha LOCAL para proteger sua carteira (minimo 10 caracteres): ", senha_wallet, sizeof(senha_wallet)) ||
+        !lerSenhaCarteiraOculta("Confirme a senha da carteira: ", confirmacao, sizeof(confirmacao))) {
+        printf("ERRO: senha da carteira deve ter pelo menos 10 caracteres.\n");
+        goto fim;
+    }
+    if (strcmp(senha_wallet, confirmacao) != 0) {
+        printf("ERRO: as senhas da carteira nao coincidem.\n");
+        goto fim;
+    }
+    if (inicializar_carteira(wallet) != 0) {
+        printf("ERRO: nao foi possivel gerar a carteira Ethereum.\n");
+        goto fim;
+    }
+    if (!carteira_salvar_arquivo_criptografado(wallet, caminho, senha_wallet)) {
+        printf("ERRO: nao foi possivel salvar a carteira criptografada.\n");
+        limpar_carteira(wallet);
+        goto fim;
+    }
+    ok = 1;
+
+fim:
+    OPENSSL_cleanse(senha_wallet, sizeof(senha_wallet));
+    OPENSSL_cleanse(confirmacao, sizeof(confirmacao));
+    return ok;
+}
+
+static int desbloquearCarteiraLocal(const char *papel, const char *email,
+                                    const char *endereco_servidor, carteira *wallet) {
+    if (wallet) limpar_carteira(wallet);
+    char caminho[512];
+    char senha_wallet[129] = {0};
+    int ok = 0;
+    if (!endereco_servidor || !*endereco_servidor ||
+        !carteira_endereco_validar(endereco_servidor)) {
+        printf("AVISO: esta conta ainda nao possui endereco Ethereum vinculado.\n");
+        return 0;
+    }
+    if (!carteira_caminho_local(papel, email, caminho, sizeof(caminho))) {
+        printf("AVISO: nao foi possivel localizar o diretorio da carteira local.\n");
+        return 0;
+    }
+    if (access(caminho, R_OK) != 0) {
+        printf("AVISO: carteira local nao encontrada neste dispositivo.\n");
+        printf("Endereco vinculado: %s\n", endereco_servidor);
+        return 0;
+    }
+    int ch;
+    while ((ch = getchar()) != '\n' && ch != EOF) { }
+    if (!lerSenhaCarteiraOculta("Senha LOCAL da carteira: ", senha_wallet, sizeof(senha_wallet))) {
+        printf("AVISO: senha da carteira invalida ou leitura cancelada.\n");
+        goto fim;
+    }
+    if (!carteira_carregar_arquivo_criptografado(wallet, caminho, senha_wallet)) {
+        printf("AVISO: nao foi possivel desbloquear a carteira (senha incorreta ou arquivo invalido).\n");
+        goto fim;
+    }
+    if (strcasecmp(wallet->endereco, endereco_servidor) != 0) {
+        limpar_carteira(wallet);
+        printf("AVISO: a carteira local nao corresponde ao endereco cadastrado no servidor.\n");
+        goto fim;
+    }
+    ok = 1;
+    printf("Carteira Ethereum desbloqueada: %s\n", wallet->endereco);
+
+fim:
+    OPENSSL_cleanse(senha_wallet, sizeof(senha_wallet));
+    return ok;
+}
 
 //Lê UMA resposta do servidor com um buffer que cresce por realloc (dobra de tamanho quando enche), sem tamanho máximo
 //fixo: a lista de caronas de 3 empresas pode passar de qualquer buffer estático e chega dividida em vários pacotes TCP.
@@ -66,7 +183,7 @@ static int lerResposta(int socketCliente, char **texto, cJSON **json) {
 }
 
 //Função para enviar a requisição de cadastrar
-void enviarCadastro(int socketCliente, char *nome, char *email, char *senha, int escolha){
+void enviarCadastro(int socketCliente, char *nome, char *email, char *senha, int escolha, const char *enderecoEthereum){
     cJSON *enviar_dados = cJSON_CreateObject();
     //Cria o pacote cJSON para a requisição
     cJSON_AddStringToObject(enviar_dados, "classe", "Cliente");
@@ -74,6 +191,9 @@ void enviarCadastro(int socketCliente, char *nome, char *email, char *senha, int
     cJSON_AddStringToObject(enviar_dados, "email", email ? email : "");
     cJSON_AddStringToObject(enviar_dados, "senha", senha ? senha : "");
     cJSON_AddStringToObject(enviar_dados, "status", "");
+    if (escolha == 2 && enderecoEthereum != NULL) {
+        cJSON_AddStringToObject(enviar_dados, "enderecoEthereum", enderecoEthereum);
+    }
     
     if (escolha == 1) {
         cJSON_AddStringToObject(enviar_dados, "acao", "login");
@@ -93,6 +213,137 @@ void enviarCadastro(int socketCliente, char *nome, char *email, char *senha, int
 //Envia o itinerário completo para o servidor (ação "confirmar_itinerario") e mostra o resultado.
 //O servidor reserva TODOS os trechos ou NENHUM: se algum trecho não tiver mais assento, nada é reservado.
 //'rota' é um array de {idTrecho, origem, destino} e não é consumido (a função usa uma cópia). Devolve 1 se confirmado.
+//---------------------------------------------------------------- blockchain (lado do passageiro)
+//cache dos trechos mostrados na busca: o passageiro precisa do id público (on-chain) e do preço para assinar a reserva
+static struct { int id; char tid[67]; char preco[24]; } cacheTrechos[256];
+static int nCacheTrechos = 0;
+
+static void memorizarTrecho(cJSON *item) {
+    int id = (int)cJSON_GetNumberValue(cJSON_GetObjectItem(item, "id"));
+    const char *tid = cJSON_GetStringValue(cJSON_GetObjectItem(item, "trechoIdChain"));
+    double preco = cJSON_GetNumberValue(cJSON_GetObjectItem(item, "preco"));
+    int k = -1;
+    for (int i = 0; i < nCacheTrechos; i++) if (cacheTrechos[i].id == id) k = i;
+    if (k < 0) { if (nCacheTrechos >= 256) nCacheTrechos = 0; k = nCacheTrechos++; }
+    cacheTrechos[k].id = id;
+    snprintf(cacheTrechos[k].tid, sizeof(cacheTrechos[k].tid), "%s", tid ? tid : "");
+    snprintf(cacheTrechos[k].preco, sizeof(cacheTrechos[k].preco), "%.2f", preco);
+    cJSON *rep = cJSON_GetObjectItem(item, "reputacao");
+    if (rep) {   //nota pública do motorista, lida do ledger (não da empresa)
+        cJSON *m = cJSON_GetObjectItem(rep, "media");
+        if (cJSON_IsNumber(m)) printf("Reputacao do motorista: %.2f/5 (%d aval.) | ausencias: %d | cancel. tardios: %d | denuncias: %d\n", m->valuedouble,
+            (int)cJSON_GetNumberValue(cJSON_GetObjectItem(rep, "avaliacoes")), (int)cJSON_GetNumberValue(cJSON_GetObjectItem(rep, "ausenciasEmbarque")),
+            (int)cJSON_GetNumberValue(cJSON_GetObjectItem(rep, "cancelamentosTardios")), (int)cJSON_GetNumberValue(cJSON_GetObjectItem(rep, "denuncias")));
+        else printf("Reputacao do motorista: SEM AVALIACOES | ausencias: %d | cancel. tardios: %d | denuncias: %d\n",
+            (int)cJSON_GetNumberValue(cJSON_GetObjectItem(rep, "ausenciasEmbarque")), (int)cJSON_GetNumberValue(cJSON_GetObjectItem(rep, "cancelamentosTardios")),
+            (int)cJSON_GetNumberValue(cJSON_GetObjectItem(rep, "denuncias")));
+    }
+}
+static const char *tidCache(int id) { for (int i = 0; i < nCacheTrechos; i++) if (cacheTrechos[i].id == id && cacheTrechos[i].tid[0]) return cacheTrechos[i].tid; return NULL; }
+static const char *precoCache(int id) { for (int i = 0; i < nCacheTrechos; i++) if (cacheTrechos[i].id == id) return cacheTrechos[i].preco; return NULL; }
+
+//reservationId das caronas listadas (id local -> id on-chain do itinerário)
+static struct { int id; char rid[67]; } cacheReservas[256];
+static int nCacheReservas = 0;
+static void memorizarReserva(cJSON *item) {
+    const char *rid = cJSON_GetStringValue(cJSON_GetObjectItem(item, "reservationId"));
+    int id = (int)cJSON_GetNumberValue(cJSON_GetObjectItem(item, "id"));
+    if (!rid) return;
+    if (nCacheReservas >= 256) nCacheReservas = 0;
+    cacheReservas[nCacheReservas].id = id;
+    snprintf(cacheReservas[nCacheReservas].rid, 67, "%s", rid);
+    nCacheReservas++;
+    printf("Itinerario no ledger: %s\n", rid);
+}
+static const char *ridCache(int id) { for (int i = nCacheReservas - 1; i >= 0; i--) if (cacheReservas[i].id == id) return cacheReservas[i].rid; return NULL; }
+
+static void somar_wei(unsigned char acc[32], const unsigned char v[32]) {
+    unsigned c = 0;
+    for (int i = 31; i >= 0; i--) { unsigned t = acc[i] + v[i] + c; acc[i] = (unsigned char)t; c = t >> 8; }
+}
+
+//Passageiro: aprova o escrow e ASSINA a reserva (reserveItinerary). Retorna 1 e preenche 'bc' (objeto "blockchain" do pedido).
+static int prepararReservaChain(int sock, Cliente *cliente, cJSON *rota, cJSON *pedido) {
+    VjParams p;
+    if (!cliente->carteiraEthereumDisponivel) return -1;                       //sem carteira: deixa o servidor responder
+    if (!vjc_parametros(sock, "Cliente", &cliente->carteiraEthereum, &p)) return -1;
+    if (!p.ativo) return 1;                                                    //blockchain desligada neste servidor
+    int n = cJSON_GetArraySize(rota);
+    unsigned char ids[16][32], total[32] = {0}, wei[32];
+    if (n < 1 || n > 16) return 0;
+    for (int i = 0; i < n; i++) {
+        int id = (int)cJSON_GetNumberValue(cJSON_GetObjectItem(cJSON_GetArrayItem(rota, i), "idTrecho"));
+        const char *tid = tidCache(id), *pr = precoCache(id);
+        if (!tid || !pr || vjabi_hex_para_bytes(tid, ids[i], 32) != 32 || !vjabi_decimal_para_wei(pr, wei)) {
+            printf("Trecho %d sem registro no ledger ou fora da ultima busca. Faca a busca novamente.\n", id);
+            return 0;
+        }
+        somar_wei(total, wei);
+    }
+    unsigned char rid[32];
+    if (RAND_bytes(rid, 32) != 1) return 0;
+    char ridHex[67]; vjabi_bytes_para_hex(rid, 32, ridHex, sizeof(ridHex));
+    char totalDec[64]; vjabi_wei_para_decimal(total, totalDec, sizeof(totalDec));
+
+    //1) approve: autoriza o escrow a bloquear SOMENTE o total do itinerario
+    VjArg ap[] = { vjarg_addr(p.escrow), vjarg_u256(total) };
+    char *cdA = vjabi_codificar("approve(address,uint256)", ap, 2);
+    cJSON *resp = NULL;
+    int ok = cdA && vjc_enviar(sock, "Cliente", &cliente->carteiraEthereum, "token", cdA, NULL, NULL, &resp);
+    free(cdA); cJSON_Delete(resp);
+    if (!ok) { printf("A rede recusou a autorizacao de pagamento (approve).\n"); return 0; }
+
+    //2) reserveItinerary assinado (nonce seguinte); o servidor so o envia depois que os assentos forem reservados (2PC)
+    if (!vjc_parametros(sock, "Cliente", &cliente->carteiraEthereum, &p)) return 0;
+    VjArg rv[] = { vjarg_b32(rid), vjarg_b32_array((const unsigned char (*)[32])ids, (size_t)n) };
+    char *cdR = vjabi_codificar("reserveItinerary(bytes32,bytes32[])", rv, 2);
+    char *raw = cdR ? vjc_assinar_chamada(&cliente->carteiraEthereum, &p, p.escrow, cdR) : NULL;
+    free(cdR);
+    if (!raw) return 0;
+    cJSON *bc = cJSON_AddObjectToObject(pedido, "blockchain");
+    cJSON_AddStringToObject(bc, "reservationId", ridHex);
+    cJSON_AddStringToObject(bc, "passenger", cliente->carteiraEthereum.endereco);
+    cJSON_AddStringToObject(bc, "rawTransaction", raw);
+    free(raw);
+    printf("Pagamento de %s VJT sera BLOQUEADO no contrato (escrow) e so sai para os motoristas apos a viagem.\n", totalDec);
+    return 1;
+}
+
+//Passageiro: confirma a conclusão da viagem (assinada). Quando todos os motoristas já confirmaram, o pagamento é liberado.
+static void concluirViagemCliente(int sock, Cliente *cliente) {
+    if (!cliente->carteiraEthereumDisponivel) { printf("Carteira bloqueada.\n"); return; }
+    cJSON *l = vjc_consultar(sock, "Cliente", "itinerarios_passageiro", cliente->carteiraEthereum.endereco, NULL);
+    cJSON *ids = l ? cJSON_GetObjectItem(l, "itinerarios") : NULL, *r;
+    char pend[16][67]; int np = 0;
+    cJSON_ArrayForEach(r, ids) {
+        const char *rid = cJSON_GetStringValue(r);
+        cJSON *it = vjc_consultar(sock, "Cliente", "itinerario", NULL, rid);
+        cJSON *esc = it ? cJSON_GetObjectItem(it, "escrow") : NULL;
+        const char *st = esc ? cJSON_GetStringValue(cJSON_GetObjectItem(esc, "status")) : NULL;
+        if (st && strcmp(st, "BLOQUEADO") == 0 && np < 16 && !cJSON_IsTrue(cJSON_GetObjectItem(esc, "passageiroConfirmou"))) {
+            snprintf(pend[np], 67, "%s", rid);
+            printf("[%d] ", np + 1); np++;
+            vjc_mostrar_itinerario(it);
+        }
+        cJSON_Delete(it);
+    }
+    cJSON_Delete(l);
+    if (np == 0) { printf("Nenhum itinerario aguardando a sua confirmacao.\n"); return; }
+    printf("Qual itinerario voce CONCLUIU? (numero, 0 para voltar): ");
+    int k; if (scanf("%d", &k) != 1 || k < 1 || k > np) return;
+    char *cd = vjc_cd_id("confirmPassengerCompletion(bytes32)", pend[k - 1]);
+    cJSON *resp = NULL;
+    int ok = cd && vjc_enviar(sock, "Cliente", &cliente->carteiraEthereum, "escrow", cd, pend[k - 1], "liberar", &resp);
+    free(cd);
+    if (ok) {
+        printf("Conclusao confirmada no ledger.\n");
+        if (cJSON_IsTrue(cJSON_GetObjectItem(resp, "pagamentoLiberado"))) printf("PAGAMENTO LIBERADO: todos os motoristas do itinerario foram pagos na mesma transacao.\n");
+        else printf("Aguardando os motoristas confirmarem seus trechos; o pagamento sera liberado quando todos confirmarem.\n");
+        printf("Agora voce pode avaliar os motoristas (menu Ledger/Reputacao).\n");
+    } else printf("A rede recusou (ainda nao chegou a hora da partida, ou o itinerario nao e seu).\n");
+    cJSON_Delete(resp);
+}
+
 int confirmarItinerario(int socketCliente, Cliente *cliente, const char *origemRota, const char *destinoRota, cJSON *rota) {
     cJSON *pedido = cJSON_CreateObject();
     cJSON_AddStringToObject(pedido, "classe", "Cliente");
@@ -102,6 +353,11 @@ int confirmarItinerario(int socketCliente, Cliente *cliente, const char *origemR
     cJSON_AddStringToObject(pedido, "origemRota", origemRota);
     cJSON_AddStringToObject(pedido, "destinoRota", destinoRota);
     cJSON_AddItemToObject(pedido, "rota", cJSON_Duplicate(rota, 1));
+    if (prepararReservaChain(socketCliente, cliente, rota, pedido) == 0) {
+        cJSON_Delete(pedido);
+        printf("Reserva nao realizada. Nenhum valor foi bloqueado alem de uma autorizacao (approve) que voce pode ignorar.\n");
+        return 0;
+    }
     char *mensagem = cJSON_PrintUnformatted(pedido);
     if (mensagem != NULL) { write(socketCliente, mensagem, strlen(mensagem)); free(mensagem); }
     cJSON_Delete(pedido);
@@ -217,6 +473,7 @@ void criarRota(int socketCliente, Cliente *cliente, char *origem, char *destino,
             printf("ID: %d | Motorista: %s\n", id, nomeMotorista);
             printf("Origem: %s -> Destino: %s\n", cOrigem, cDestino);
             printf("Data: %s Hora: %s Capacidade: %d Preco: %.2f\n", dItem, hItem, capacidade, preco);
+            memorizarTrecho(item);
         }
         printf("=============================================\n");
 
@@ -383,6 +640,7 @@ void buscarCarona(int socketCliente, Cliente *cliente) {
         printf("Hora: %s\n", hora);
         printf("Capacidade: %d\n", capacidade);
         printf("Preco: %.2f\n", preco);
+        memorizarTrecho(item);
     }
     printf("====================================\n");
     cJSON_Delete(arrayResposta);
@@ -469,6 +727,7 @@ void ver_caronas(int socketCliente, Cliente *cliente){
             printf("Hora: %s\n", hora);
             printf("Capacidade: %d\n", capacidade);
             printf("Preco: %.2f\n", preco);
+            memorizarReserva(item);
         }
         printf("====================================\n");
         cJSON_Delete(arrayResposta);
@@ -541,6 +800,7 @@ void cancelar_carona(int socketCliente, Cliente *cliente){
             printf("Hora: %s\n", hora);
             printf("Capacidade: %d\n", capacidade);
             printf("Preco: %.2f\n", preco);
+            memorizarReserva(item);
         }
         printf("====================================\n");
         cJSON_Delete(arrayResposta);
@@ -566,6 +826,21 @@ void cancelar_carona(int socketCliente, Cliente *cliente){
         cJSON_AddStringToObject(respostaSelecionada, "emailCliente", cliente->email);
         cJSON_AddStringToObject(respostaSelecionada, "nomeCliente", cliente->nome);
         cJSON_AddNumberToObject(respostaSelecionada, "idSelecionado", idSelecionado);
+        if (ridCache(idSelecionado) && cliente->carteiraEthereumDisponivel) {
+            //blockchain: o PASSAGEIRO assina o cancelamento; quanto volta (100%/50%/0%) é decidido pelo contrato
+            VjParams p;
+            char *cdc = vjc_cd_id("cancelReservation(bytes32)", ridCache(idSelecionado));
+            if (cdc && vjc_parametros(socketCliente, "Cliente", &cliente->carteiraEthereum, &p) && p.ativo) {
+                char *raw = vjc_assinar_chamada(&cliente->carteiraEthereum, &p, p.escrow, cdc);
+                if (raw) {
+                    cJSON_AddStringToObject(respostaSelecionada, "reservationId", ridCache(idSelecionado));
+                    cJSON *bc = cJSON_AddObjectToObject(respostaSelecionada, "blockchain");
+                    cJSON_AddStringToObject(bc, "rawTransaction", raw);
+                    free(raw);
+                }
+            }
+            free(cdc);
+        }
         char *mensagemSelecionada = cJSON_PrintUnformatted(respostaSelecionada);
         if (mensagemSelecionada != NULL) {
             write(socketCliente, mensagemSelecionada, strlen(mensagemSelecionada));
@@ -579,6 +854,13 @@ void cancelar_carona(int socketCliente, Cliente *cliente){
             buffer_mensagem[bytes] = '\0';
             if (strcmp(buffer_mensagem, "CARONA_CANCELADA") == 0) {
                 printf("Carona cancelada com sucesso!\n");
+                if (ridCache(idSelecionado)) {
+                    cJSON *it = vjc_consultar(socketCliente, "Cliente", "itinerario", NULL, ridCache(idSelecionado));
+                    cJSON *esc = it ? cJSON_GetObjectItem(it, "escrow") : NULL;
+                    if (esc) printf("Regra do consorcio aplicada pela rede: reembolso de %.0f%% do total de %s VJT.\n",
+                                    cJSON_GetNumberValue(cJSON_GetObjectItem(esc, "reembolsoBps")) / 100.0, cJSON_GetStringValue(cJSON_GetObjectItem(esc, "total")));
+                    cJSON_Delete(it);
+                }
                 printf("Se o trecho fazia parte de um itinerario, o itinerario inteiro foi cancelado e os outros trechos foram liberados.\n");
             } else if (strcmp(buffer_mensagem, "CANCELAMENTO_PENDENTE") == 0) {
                 printf("Cancelamento registrado. Uma empresa participante esta indisponivel; a liberacao dos demais trechos sera retransmitida automaticamente.\n");
@@ -701,7 +983,9 @@ void telaMenu(int socketCliente, Cliente *cliente){
         printf(" 2- Cancelar Reserva\n");
         printf(" 3- Ver minhas Caronas\n");
         printf(" 4- Ver Notificacoes\n");
-        printf(" 5- Sair da Conta\n");
+        printf(" 5- Concluir viagem (confirmar e liberar pagamento)\n");
+        printf(" 6- Ledger: saldo, reputacao, auditoria, avaliar\n");
+        printf(" 7- Sair da Conta\n");
         printf("====================================\n");
         printf("Escolha uma opcao: ");
         scanf("%d", &escolha);
@@ -715,11 +999,19 @@ void telaMenu(int socketCliente, Cliente *cliente){
         } else if (escolha == 4) {
             ver_notificacoes(socketCliente, cliente);
         } else if (escolha == 5) {
+            concluirViagemCliente(socketCliente, cliente);
+        } else if (escolha == 6) {
+            if (cliente->carteiraEthereumDisponivel) vjc_menu_ledger(socketCliente, "Cliente", &cliente->carteiraEthereum);
+            else printf("Carteira bloqueada.\n");
+        } else if (escolha == 7) {
             sair = 1;
         } else {
             printf("Opcao invalida. Tente novamente.\n");
         }
     }
+    limpar_carteira(&cliente->carteiraEthereum);
+    cliente->carteiraEthereumDisponivel = 0;
+    cliente->status = DESCONECTADO;
 
 }
 
@@ -736,7 +1028,7 @@ void telaLogin(int socketCliente, Cliente *cliente){
             printf("                Login               \n");
             printf("====================================\n");
             printf(" 1- Email: %s\n", cliente->email);
-            printf(" 2- Senha: %s\n", cliente->senha);
+            printf(" 2- Senha: ********\n");
             printf(" 3- Enviar Login                    \n");
             printf(" 4- Voltar                          \n");
             printf("====================================\n");
@@ -748,9 +1040,9 @@ void telaLogin(int socketCliente, Cliente *cliente){
                 scanf(" %49[^\n]", cliente->email);
             } else if (escolha == 2) {
                 printf("Digite sua senha: ");
-                scanf(" %49[^\n]", cliente->senha);
+                scanf(" %64[^\n]", cliente->senha);
             } else if (escolha == 3) {
-                enviarCadastro(socketCliente, cliente->nome, cliente->email, cliente->senha, 1);
+                enviarCadastro(socketCliente, cliente->nome, cliente->email, cliente->senha, 1, NULL);
                 enviou = 1;
             } else if (escolha == 4) {
                 sair = 1;
@@ -786,6 +1078,11 @@ void telaLogin(int socketCliente, Cliente *cliente){
                 cliente->status = AUTENTICADO;
                 strncpy(cliente->nome, nome, sizeof(cliente->nome) - 1);
                 cliente->nome[sizeof(cliente->nome) - 1] = '\0';
+                const char *enderecoEthereum = cJSON_GetStringValue(
+                    cJSON_GetObjectItem(respostaJSON, "enderecoEthereum"));
+                cliente->carteiraEthereumDisponivel = desbloquearCarteiraLocal(
+                    "cliente", cliente->email, enderecoEthereum,
+                    &cliente->carteiraEthereum);
                 autenticado = 1;
             }
         }
@@ -797,7 +1094,7 @@ void telaLogin(int socketCliente, Cliente *cliente){
 
 void telaCadastro(int socketCliente, Cliente *cliente){
     int escolha = 0;
-    char buffer_mensagem[20] = {0};
+    char buffer_mensagem[64] = {0};
     int sair = 0;
     int enviou = 0;
     while(sair != 1){
@@ -806,7 +1103,7 @@ void telaCadastro(int socketCliente, Cliente *cliente){
         printf("====================================\n");
         printf(" 1- Nome: %s\n", cliente->nome);
         printf(" 2- Email: %s\n", cliente->email);
-        printf(" 3- Senha: %s\n", cliente->senha);
+        printf(" 3- Senha: ********\n");
         printf(" 4- Enviar Cadastro                 \n");
         printf(" 5- Voltar                          \n");
         printf("====================================\n");
@@ -821,9 +1118,16 @@ void telaCadastro(int socketCliente, Cliente *cliente){
             scanf(" %49[^\n]", cliente->email);
         } else if (escolha == 3) {
             printf("Digite sua senha: ");
-            scanf(" %49[^\n]", cliente->senha);
+            scanf(" %64[^\n]", cliente->senha);
         } else if (escolha == 4) {
-            enviarCadastro(socketCliente, cliente->nome, cliente->email, cliente->senha, 2);
+            char caminhoCarteira[512] = {0};
+            if (!prepararCarteiraCadastro("cliente", cliente->email,
+                                          &cliente->carteiraEthereum,
+                                          caminhoCarteira, sizeof(caminhoCarteira))) {
+                continue;
+            }
+            enviarCadastro(socketCliente, cliente->nome, cliente->email,
+                           cliente->senha, 2, cliente->carteiraEthereum.endereco);
             enviou = 1;
             break;
         } else if (escolha == 5) {
@@ -841,13 +1145,22 @@ void telaCadastro(int socketCliente, Cliente *cliente){
     if (bytes > 0) {
         buffer_mensagem[bytes] = '\0';
         if (strcmp(buffer_mensagem, "EMAIL_JA_CADASTRADO") == 0) {
+            char caminhoCarteira[512];
+            if (carteira_caminho_local("cliente", cliente->email, caminhoCarteira, sizeof(caminhoCarteira))) unlink(caminhoCarteira);
+            limpar_carteira(&cliente->carteiraEthereum);
             printf("Email ja cadastrado. Tente novamente.\n");
             telaCadastro(socketCliente, cliente);
         } else if (strcmp(buffer_mensagem, "CADASTRO_REALIZADO") == 0) {
             printf("Cadastro realizado com sucesso!\n");
+            printf("Carteira Ethereum vinculada: %s\n", cliente->carteiraEthereum.endereco);
+            cliente->carteiraEthereumDisponivel = 1;
             cliente->status = AUTENTICADO;
-        } else if (strcmp(buffer_mensagem, "DADOS_INVALIDOS") == 0) {
-            printf("Preencha todos os campos! Tente novamente.\n");
+        } else if (strcmp(buffer_mensagem, "CARTEIRA_JA_VINCULADA") == 0 ||
+                   strcmp(buffer_mensagem, "DADOS_INVALIDOS") == 0) {
+            char caminhoCarteira[512];
+            if (carteira_caminho_local("cliente", cliente->email, caminhoCarteira, sizeof(caminhoCarteira))) unlink(caminhoCarteira);
+            limpar_carteira(&cliente->carteiraEthereum);
+            printf("Dados invalidos ou carteira ja vinculada. Tente novamente.\n");
             telaCadastro(socketCliente, cliente);
         } else {
             printf("Resposta desconhecida do servidor: %s\n", buffer_mensagem);
@@ -943,6 +1256,7 @@ int main(){
         printf("ERRO: O SERVIDOR ESTA OFFLINE\n");
     }
     
+    limpar_carteira(&cliente->carteiraEthereum);
     free(cliente);
     close(socketCliente);
     return 0;

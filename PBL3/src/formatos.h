@@ -1,5 +1,7 @@
 #ifndef formatos_h
 #define formatos_h
+
+#include "carteira.h"
 //enum de status
 typedef enum{
     DESCONECTADO,
@@ -16,18 +18,22 @@ typedef struct {
     int id;
     char nome[50];
     char email[50];
-    char senha[20];
+    char senha[65];
     Status status;
+    carteira carteiraEthereum; /* chave privada permanece somente no processo cliente */
+    int carteiraEthereumDisponivel;
 } Cliente;
 //struct para o motorista
 typedef struct {
     int id;
     char nome[50];
     char email[50];
-    char senha[20];
+    char senha[65];
     int reservas;
     lista_trechos *trechos;
     Status status;
+    carteira carteiraEthereum; /* chave privada permanece somente no processo motorista */
+    int carteiraEthereumDisponivel;
 } Motorista;
 
 #endif

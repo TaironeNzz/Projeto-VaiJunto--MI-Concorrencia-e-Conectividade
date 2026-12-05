@@ -7,11 +7,18 @@ interface IVaiJuntoEscrowView {
     function segmentCount(bytes32 reservationId) external view returns (uint256);
     function driverAt(bytes32 reservationId, uint256 index) external view returns (address);
     function statusOf(bytes32 reservationId) external view returns (uint8);
+    function departureOf(bytes32 reservationId) external view returns (uint64);
+    function fullRefundBeforeSeconds() external view returns (uint64);
+    function cancelInfo(bytes32 reservationId) external view returns (
+        address cancelledBy, uint64 cancelledAt, uint64 departureAt, uint16 refundBps
+    );
 }
 
 /// @title VaiJuntoReputation
-/// @notice Histórico append-only de avaliações e ocorrências associadas a itinerários.
+/// @notice Histórico PÚBLICO e append-only de avaliações e ocorrências, vinculado à carteira do usuário
+///         (e não à empresa em que ele se cadastrou). Não existe função de editar, ocultar ou apagar.
 /// @dev Evidências/documentos ficam fora da cadeia; apenas seu hash é registrado on-chain.
+///      A autoria vem de msg.sender: ninguém registra em nome de outro.
 contract VaiJuntoReputation {
     enum RecordType { Review, NoShow, LateCancellation, Complaint }
 
@@ -26,13 +33,25 @@ contract VaiJuntoReputation {
         uint64 timestamp;
     }
 
+    /// @dev Contadores recalculáveis a partir dos registros; ficam on-chain para que a nota seja verificável.
+    struct Summary {
+        uint32 reviews;
+        uint32 scoreSum;
+        uint32 noShows;
+        uint32 lateCancellations;
+        uint32 complaints;
+        uint64 firstRecordAt;
+    }
+
     IVaiJuntoEscrowView public immutable escrow;
     uint256 public nextRecordId = 1;
 
     mapping(uint256 => Record) private records;
     mapping(address => uint256[]) private recordsByUser;
+    mapping(address => Summary) private summaries;
     mapping(bytes32 => mapping(address => mapping(address => bool))) public hasReviewed;
     mapping(bytes32 => mapping(address => mapping(address => mapping(uint8 => bool)))) public incidentReported;
+    mapping(bytes32 => bool) public lateCancellationRecorded;
 
     event ReputationRecorded(
         uint256 indexed recordId,
@@ -51,13 +70,15 @@ contract VaiJuntoReputation {
     error InvalidScore();
     error InvalidRecordType();
     error DuplicateRecord();
+    error NotLateCancellation();
+    error TooEarly();
 
     constructor(address escrowAddress) {
         if (escrowAddress == address(0)) revert InvalidReservation();
         escrow = IVaiJuntoEscrowView(escrowAddress);
     }
 
-    /// @notice Passageiro avalia um motorista que participou do itinerário pago.
+    /// @notice Avaliação (1 a 5) entre passageiro e motorista de um itinerário JÁ PAGO (concluído).
     function recordReview(bytes32 reservationId, address subject, uint8 score, bytes32 evidenceHash) external {
         if (score < 1 || score > 5) revert InvalidScore();
         if (escrow.statusOf(reservationId) != 2) revert InvalidReservation(); // Status.Paid
@@ -77,16 +98,32 @@ contract VaiJuntoReputation {
         _append(reservationId, msg.sender, subject, RecordType.Review, score, evidenceHash);
     }
 
-    /// @notice Passageiro ou motorista registra ocorrência referente a outro participante.
-    /// @dev A autoria é garantida por msg.sender; o contrato não declara a veracidade da denúncia.
+    /// @notice Ausência no embarque (NoShow) ou denúncia (Complaint) sobre outro participante do itinerário.
+    /// @dev NoShow só pode ser lançada depois do horário de partida. A autoria é garantida por msg.sender;
+    ///      o contrato prova QUEM registrou e QUANDO, não a veracidade do relato.
+    ///      O cancelamento tardio NÃO é lançado por aqui: é derivado da própria cadeia (registrarCancelamentoTardio).
     function recordIncident(bytes32 reservationId, address subject, RecordType recordType, bytes32 evidenceHash) external {
-        if (recordType == RecordType.Review) revert InvalidRecordType();
+        if (recordType != RecordType.NoShow && recordType != RecordType.Complaint) revert InvalidRecordType();
         if (!escrow.isParticipant(reservationId, msg.sender)) revert NotParticipant();
         if (!escrow.isParticipant(reservationId, subject) || subject == msg.sender) revert InvalidSubject();
+        if (recordType == RecordType.NoShow && block.timestamp < escrow.departureOf(reservationId)) revert TooEarly();
         uint8 kind = uint8(recordType);
         if (incidentReported[reservationId][msg.sender][subject][kind]) revert DuplicateRecord();
         incidentReported[reservationId][msg.sender][subject][kind] = true;
         _append(reservationId, msg.sender, subject, recordType, 0, evidenceHash);
+    }
+
+    /// @notice Cancelamento tardio, derivado do estado do escrow. QUALQUER pessoa (ou o servidor de qualquer
+    ///         empresa) pode acionar; ninguém consegue impedir nem alterar o registro. O autor registrado é o
+    ///         próprio escrow, o que indica "regra aplicada pela rede".
+    function registrarCancelamentoTardio(bytes32 reservationId) external {
+        if (escrow.statusOf(reservationId) != 3) revert NotLateCancellation(); // Status.Cancelled
+        if (lateCancellationRecorded[reservationId]) revert DuplicateRecord();
+        (address culpado, uint64 quando, uint64 partida,) = escrow.cancelInfo(reservationId);
+        // tardio = o cancelamento ocorreu dentro da janela de reembolso integral
+        if (culpado == address(0) || uint256(quando) + escrow.fullRefundBeforeSeconds() <= partida) revert NotLateCancellation();
+        lateCancellationRecorded[reservationId] = true;
+        _append(reservationId, address(escrow), culpado, RecordType.LateCancellation, 0, reservationId);
     }
 
     function _isDriver(bytes32 reservationId, address candidate) private view returns (bool) {
@@ -107,8 +144,18 @@ contract VaiJuntoReputation {
         records[id] = Record(id, reservationId, actor, subject, recordType, score, evidenceHash, uint64(block.timestamp));
         recordsByUser[actor].push(id);
         recordsByUser[subject].push(id);
+
+        Summary storage s = summaries[subject];
+        if (s.firstRecordAt == 0) s.firstRecordAt = uint64(block.timestamp);
+        if (recordType == RecordType.Review) { s.reviews += 1; s.scoreSum += score; }
+        else if (recordType == RecordType.NoShow) s.noShows += 1;
+        else if (recordType == RecordType.LateCancellation) s.lateCancellations += 1;
+        else s.complaints += 1;
+
         emit ReputationRecorded(id, reservationId, actor, subject, recordType, score, evidenceHash, uint64(block.timestamp));
     }
+
+    // ------------------------------------------------------------------ consultas
 
     function getRecord(uint256 recordId) external view returns (Record memory) {
         return records[recordId];
@@ -120,5 +167,16 @@ contract VaiJuntoReputation {
 
     function getUserRecordCount(address user) external view returns (uint256) {
         return recordsByUser[user].length;
+    }
+
+    /// @notice Resumo da reputação de um usuário COMO ALVO de avaliações/ocorrências.
+    function getSummary(address user) external view returns (Summary memory) {
+        return summaries[user];
+    }
+
+    /// @notice Média das notas em centésimos (475 = 4,75). Zero quando ainda não há avaliações.
+    function averageScoreCents(address user) external view returns (uint256) {
+        Summary storage s = summaries[user];
+        return s.reviews == 0 ? 0 : (uint256(s.scoreSum) * 100) / s.reviews;
     }
 }

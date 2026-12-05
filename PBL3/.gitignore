@@ -3,3 +3,26 @@
 node_modules/
 artifacts/
 cache/
+.dev-signers.json
+.dev-passenger.json
+
+.dev-drivers.json
+.dev-reservation.json
+.dev-cancellation-reservation.json
+.dev-noshow-reservation.json
+.dev-late-cancellation.json
+
+# Carteiras locais criptografadas (nunca versionar)
+carteiras/
+
+# Resíduos que não devem ir para o GitHub
+bin/
+run/
+logs/
+simulador/__pycache__/
+*Zone.Identifier*
+besu-test-network/logs/
+besu-rede/config/static-nodes.json
+besu-rede/config/permissions_config.toml
+deployments/*.json
+!deployments/.gitkeep

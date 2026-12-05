@@ -1,0 +1,25 @@
+# Configuração comum a TODOS os nós validadores da rede VAIJUNTO (Besu + QBFT).
+# O IP anunciado (--p2p-host) vem do docker-compose (variável MEU_IP); static-nodes.json e
+# permissions_config.toml são gerados por ./gerar-rede.sh a partir dos IPs dos 4 computadores.
+genesis-file="/config/genesis.json"
+node-private-key-file="/opt/besu/keys/nodekey"
+data-path="/opt/besu/data"
+logging="INFO"
+min-gas-price=0
+revert-reason-enabled=true
+
+p2p-port=30303
+discovery-enabled=false
+static-nodes-file="/config/static-nodes.json"
+
+# Rede PERMISSIONADA: só os enodes listados em permissions_config.toml entram na rede.
+permissions-nodes-config-file-enabled=true
+permissions-nodes-config-file="/config/permissions_config.toml"
+
+# JSON-RPC: o servidor da empresa e o auditor falam com o nó do PRÓPRIO computador.
+host-allowlist=["*"]
+rpc-http-enabled=true
+rpc-http-host="0.0.0.0"
+rpc-http-port=8545
+rpc-http-cors-origins=["*"]
+rpc-http-api=["ETH","NET","WEB3","QBFT","ADMIN","TXPOOL"]

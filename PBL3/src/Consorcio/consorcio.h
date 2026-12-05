@@ -16,6 +16,7 @@
 #define ITIN_DUPLICADO             -3
 #define ITIN_ERRO                  -4
 #define ITIN_EMPRESA_INDISPONIVEL  -5
+#define ITIN_PENDENTE                 2 /* COMMIT decidido; aguardando recibo do escrow no Besu */
 
 int  consorcioPortaClientes(void);
 int  consorcioPortaRest(void);

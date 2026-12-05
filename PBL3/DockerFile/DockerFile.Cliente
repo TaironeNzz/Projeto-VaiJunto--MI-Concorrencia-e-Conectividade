@@ -4,16 +4,17 @@
 # Com o docker-compose: docker compose run --rm cliente   (host do servidor: empresa1, empresa2 ou empresa3)
 FROM gcc:latest
 
-# libsodium: suporte às carteiras e assinaturas digitais do VAIJUNTO.
+# OpenSSL: geração de contas secp256k1 e keystore local criptografado.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libsodium-dev \
+ && apt-get install -y --no-install-recommends libssl-dev \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY cJSON/ ./cJSON/
 COPY src/cliente.c src/formatos.h ./src/
+COPY src/Blockchain/ ./src/Blockchain/
 
-# cliente.c inclui "cJSON.h" e "formatos.h": as pastas entram com -I
-RUN gcc -Wall -I cJSON -I src src/cliente.c cJSON/cJSON.c -o /usr/local/bin/cliente_bin
+RUN mkdir -p /app/carteiras && chmod 700 /app/carteiras
+RUN gcc -Wall -I cJSON -I src -I src/Blockchain src/cliente.c src/Blockchain/carteira.c src/Blockchain/vjabi.c src/Blockchain/vjcliente.c src/Blockchain/transacao.c cJSON/cJSON.c -o /usr/local/bin/cliente_bin -lssl -lcrypto -lm
 
 CMD ["cliente_bin"]

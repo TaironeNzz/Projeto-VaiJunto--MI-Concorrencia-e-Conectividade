@@ -1,0 +1,47 @@
+# Os 4 validadores na MESMA máquina (ensaio e testes automatizados). Para a apresentação use docker-compose.no.yml
+# (um validador por computador do laboratório).
+#
+#   ./gerar-rede.sh 172.30.0.11 172.30.0.12 172.30.0.13 172.30.0.14
+#   docker compose -f docker-compose.local.yml up -d
+#   RPC dos nós no host: 8541 (no1), 8542 (no2), 8543 (no3), 8544 (no4)
+x-no: &no
+  image: hyperledger/besu:${BESU_VERSION:-26.2.0}
+  restart: "no"
+  entrypoint: ["/opt/besu/bin/besu"]
+services:
+  no1:
+    <<: *no
+    container_name: besu-no1
+    command: ["--config-file=/config/config.toml", "--p2p-host=172.30.0.11"]
+    ports: ["8541:8545"]
+    volumes: ["./config:/config:ro", "./nos/no1:/opt/besu/keys:ro", "besu-data-no1:/opt/besu/data"]
+    networks: { besu: { ipv4_address: 172.30.0.11 } }
+  no2:
+    <<: *no
+    container_name: besu-no2
+    command: ["--config-file=/config/config.toml", "--p2p-host=172.30.0.12"]
+    ports: ["8542:8545"]
+    volumes: ["./config:/config:ro", "./nos/no2:/opt/besu/keys:ro", "besu-data-no2:/opt/besu/data"]
+    networks: { besu: { ipv4_address: 172.30.0.12 } }
+  no3:
+    <<: *no
+    container_name: besu-no3
+    command: ["--config-file=/config/config.toml", "--p2p-host=172.30.0.13"]
+    ports: ["8543:8545"]
+    volumes: ["./config:/config:ro", "./nos/no3:/opt/besu/keys:ro", "besu-data-no3:/opt/besu/data"]
+    networks: { besu: { ipv4_address: 172.30.0.13 } }
+  no4:
+    <<: *no
+    container_name: besu-no4
+    command: ["--config-file=/config/config.toml", "--p2p-host=172.30.0.14"]
+    ports: ["8544:8545"]
+    volumes: ["./config:/config:ro", "./nos/no4:/opt/besu/keys:ro", "besu-data-no4:/opt/besu/data"]
+    networks: { besu: { ipv4_address: 172.30.0.14 } }
+networks:
+  besu:
+    ipam: { config: [{ subnet: 172.30.0.0/24 }] }
+volumes:
+  besu-data-no1: { name: besu-data-no1 }
+  besu-data-no2: { name: besu-data-no2 }
+  besu-data-no3: { name: besu-data-no3 }
+  besu-data-no4: { name: besu-data-no4 }

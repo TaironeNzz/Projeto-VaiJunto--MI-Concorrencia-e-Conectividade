@@ -18,9 +18,9 @@
 # ---------------------------------------------------------------------------------------------
 FROM gcc:latest
 
-# libsodium: criptografia da futura camada Blockchain | libmicrohttpd: API REST | curl: healthcheck
+# libmicrohttpd: API REST | curl: healthcheck
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libsodium-dev libmicrohttpd-dev curl \
+ && apt-get install -y --no-install-recommends libmicrohttpd-dev libcurl4-openssl-dev libssl-dev curl \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -29,14 +29,18 @@ COPY GrafoMapa/ ./GrafoMapa/
 COPY src/formatos.h ./src/formatos.h
 # copia o código da empresa para um diretório de build com nome de diretório ASCII para simplificar o build
 COPY src/Consorcio/ ./consorcio/
+COPY src/Blockchain/ ./blockchain/
 
 # Todos os módulos do servidor: servidor + consórcio (2PC) + relógio de Lamport + grafo do mapa + cJSON.
 # Cada módulo inclui os outros por "nome.h", então as pastas entram no caminho de busca com -I.
 RUN gcc -O2 -Wall -Wno-unused-variable -Wno-unused-function \
-        -I cJSON -I GrafoMapa -I src -I consorcio \
+        -I cJSON -I GrafoMapa -I src -I consorcio -I blockchain \
         -o /usr/local/bin/servidor_bin \
-        consorcio/servidor.c consorcio/consorcio.c consorcio/lamport.c GrafoMapa/grafomapa.c cJSON/cJSON.c \
-        -lmicrohttpd -pthread
+        consorcio/servidor.c consorcio/consorcio.c consorcio/lamport.c \
+        blockchain/besu_client.c blockchain/carteira.c blockchain/transacao.c \
+        blockchain/vjabi.c blockchain/vjchain.c \
+        GrafoMapa/grafomapa.c cJSON/cJSON.c \
+        -lmicrohttpd -lcurl -lssl -lcrypto -pthread -lm
 
 # diretório de trabalho com os dados persistentes (o servidor cria as subpastas sozinho)
 RUN mkdir -p /srv/empresa
@@ -47,7 +51,16 @@ ENV EMPRESA_ID=1 \
     PORTA_CLIENTES=65432 \
     PORTA_REST=8080 \
     PEERS="" \
-    MODO_TESTE=0
+    MODO_TESTE=0 \
+    VAIJUNTO_BESU_ENABLED=0 \
+    BESU_RPC_URL= \
+    BESU_CHAIN_ID= \
+    BESU_ESCROW_ADDRESS= \
+    VAIJUNTO_TOKEN_ADDRESS= \
+    VAIJUNTO_REGISTRO_ADDRESS= \
+    VAIJUNTO_REPUTACAO_ADDRESS= \
+    TZ_OFFSET_HORAS=-3 \
+    BESU_RECEIPT_TIMEOUT_MS=8000
 
 EXPOSE 65432 8080
 

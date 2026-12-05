@@ -40,6 +40,12 @@
 #include "consorcio.h"
 #include "servidor.h"
 #include "lamport.h"
+#include "besu_client.h"
+#include "carteira.h"
+#include "vjchain.h"
+#include "vjabi.h"
+#include <math.h>
+#include <openssl/crypto.h>
 
 #define DIR_TX            "transacoes"
 #define MAX_PEERS         16
@@ -61,6 +67,15 @@ static int suspeitaMs       = 3000;  /* durante esse tempo um par que falhou é 
 static int modoTeste        = 0;     /* expõe campos de auditoria na API (apenas para o teste automatizado) */
 static int testePausaDecisaoMs = 0;  /* janela controlada para testar cancelamento concorrente (somente MODO_TESTE) */
 
+/* Integração opcional com o escrow. Quando habilitada, um itinerário só fica CONFIRMADO
+ * depois que todos os participantes do 2PC confirmam COMMIT e a ReservationFunded é
+ * observada em um recibo válido da blockchain. */
+static int besuObrigatorio = 0;
+static BesuCliente besuCliente;
+static uint64_t besuChainIdConfigurado = 0;
+static int besuReceiptTimeoutMs = 8000;
+static char besuEscrowAddress[CARTEIRA_ENDERECO_TAMANHO];
+
 typedef struct {
     int       id;
     char      host[128];
@@ -81,6 +96,17 @@ int consorcioEmpresaId(void)     { return empresaId; }
 static int envInt(const char *nome, int padrao) {
     const char *v = getenv(nome);
     return (v != NULL && *v != '\0') ? atoi(v) : padrao;
+}
+
+static int envUint64(const char *nome, uint64_t *saida) {
+    const char *v = getenv(nome);
+    if (!v || !*v || !saida) return 0;
+    char *fim = NULL;
+    errno = 0;
+    unsigned long long n = strtoull(v, &fim, 10);
+    if (errno != 0 || !fim || *fim != '\0' || n == 0) return 0;
+    *saida = (uint64_t)n;
+    return 1;
 }
 
 static long long nowMs(void) { /* relógio monotônico: só serve para medir intervalos locais */
@@ -471,6 +497,12 @@ static int bloqueioIndice(cJSON *t, const char *tx) {
 }
 
 /* visão pública do trecho (sem e-mails). Com auditoria (só em MODO_TESTE) inclui as transações. */
+/* Com a blockchain ligada, um trecho só existe para o consórcio depois de registrado no ledger
+ * (cadastro assinado pela carteira do motorista). Trechos "PENDENTE_CHAIN" ficam invisíveis. */
+static int trechoRegistradoNaChain(cJSON *t) {
+    return !besuObrigatorio || jstr(t, "trechoIdChain") != NULL;
+}
+
 static cJSON *trechoPublico(cJSON *t, int auditoria) {
     cJSON *o = cJSON_CreateObject();
     cJSON_AddNumberToObject(o, "empresaId", empresaId);
@@ -487,6 +519,13 @@ static cJSON *trechoPublico(cJSON *t, int auditoria) {
     cJSON_AddNumberToObject(o, "capacidade", cap);
     cJSON_AddNumberToObject(o, "capacidadeTotal", jnum(t, "capacidadeTotal", cap + nc + nb));
     cJSON_AddNumberToObject(o, "preco", jnum(t, "preco", 0));
+    {   /* identificação on-chain do trecho (registro público); o cliente usa para assinar a reserva */
+        const char *tid = jstr(t, "trechoIdChain"), *w = jstr(t, "walletMotorista");
+        if (tid) cJSON_AddStringToObject(o, "trechoIdChain", tid);
+        if (w) cJSON_AddStringToObject(o, "walletMotorista", w);
+        const char *pe = jstr(t, "partidaEpoch");
+        if (pe) cJSON_AddStringToObject(o, "partidaEpoch", pe);
+    }
     if (auditoria && modoTeste) {
         cJSON_AddNumberToObject(o, "clientes", nc);
         cJSON *rs = cJSON_AddArrayToObject(o, "reservas"), *it;
@@ -619,6 +658,7 @@ static int tentarHold(PTx *tx, int idTrecho, const char *origem, const char *des
     int r;
     if (!t) { r = H_NAO_ENC; goto fim; }
     if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(t, "cancelando"))) { r = H_NAO_ENC; goto fim; }
+    if (!trechoRegistradoNaChain(t)) { r = H_NAO_ENC; goto fim; }
     const char *o = jstr(t, "origem"), *d = jstr(t, "destino");
     if (!o || !d || strcmp(o, origem) != 0 || strcmp(d, destino) != 0) { r = H_INCOMP; goto fim; }
     if (arrayTemString(cJSON_GetObjectItemCaseSensitive(t, "clientes"), tx->passageiroId)) { r = H_DUP; goto fim; }
@@ -1030,10 +1070,348 @@ static int coordGravar(const char *tx, cJSON *j) {
     return ok;
 }
 
+static int texto_hex_valido(const char *s, size_t digitos) {
+    if (!s || strncmp(s, "0x", 2) != 0 || strlen(s + 2) != digitos) return 0;
+    for (size_t i = 2; s[i]; ++i)
+        if (!((s[i] >= '0' && s[i] <= '9') ||
+              (s[i] >= 'a' && s[i] <= 'f') ||
+              (s[i] >= 'A' && s[i] <= 'F'))) return 0;
+    return 1;
+}
+
+static void json_definir_string(cJSON *obj, const char *chave, const char *valor) {
+    if (!obj || !chave || !valor) return;
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, chave);
+    if (item) cJSON_ReplaceItemInObjectCaseSensitive(obj, chave, cJSON_CreateString(valor));
+    else cJSON_AddStringToObject(obj, chave, valor);
+}
+
+static int hex_para_bytes(const char *hex, unsigned char *saida, size_t capacidade, size_t *tamanho) {
+    if (tamanho) *tamanho = 0;
+    if (!hex || !saida || !tamanho || strncmp(hex, "0x", 2) != 0) return 0;
+    size_t n = strlen(hex + 2);
+    if ((n & 1U) != 0 || n / 2 > capacidade) return 0;
+    for (size_t i = 0; i < n / 2; ++i) {
+        int hi, lo;
+        char a = hex[2 + i * 2], b = hex[3 + i * 2];
+        hi = (a >= '0' && a <= '9') ? a - '0' :
+             (a >= 'a' && a <= 'f') ? a - 'a' + 10 :
+             (a >= 'A' && a <= 'F') ? a - 'A' + 10 : -1;
+        lo = (b >= '0' && b <= '9') ? b - '0' :
+             (b >= 'a' && b <= 'f') ? b - 'a' + 10 :
+             (b >= 'A' && b <= 'F') ? b - 'A' + 10 : -1;
+        if (hi < 0 || lo < 0) return 0;
+        saida[i] = (unsigned char)((hi << 4) | lo);
+    }
+    *tamanho = n / 2;
+    return 1;
+}
+
+static void bytes_para_hex_0x(const unsigned char *bytes, size_t n, char *saida, size_t cap) {
+    static const char h[] = "0123456789abcdef";
+    if (!saida || cap < 2 * n + 3) return;
+    saida[0] = '0'; saida[1] = 'x';
+    for (size_t i = 0; i < n; ++i) {
+        saida[2 + i * 2] = h[bytes[i] >> 4];
+        saida[3 + i * 2] = h[bytes[i] & 0x0f];
+    }
+    saida[2 + n * 2] = '\0';
+}
+
+static int besu_hash_transacao_raw(const char *raw, char hash_saida[67]) {
+    if (!raw || strlen(raw) < 6 || strlen(raw) > 131074 || (strlen(raw) & 1U) != 0) return 0;
+    size_t max_bytes = strlen(raw) / 2;
+    unsigned char *bytes = malloc(max_bytes);
+    if (!bytes) return 0;
+    size_t n = 0;
+    unsigned char hash[32];
+    int ok = hex_para_bytes(raw, bytes, max_bytes, &n) && n > 0 &&
+             carteira_keccak256(bytes, n, hash);
+    if (ok) bytes_para_hex_0x(hash, sizeof(hash), hash_saida, 67);
+    OPENSSL_cleanse(hash, sizeof(hash));
+    OPENSSL_cleanse(bytes, max_bytes);
+    free(bytes);
+    return ok;
+}
+
+/* Converte os preços (armazenados pelo servidor com duas casas decimais) para wei-VJT.
+ * O token VJT tem 18 casas; 1 centavo equivale a 10^16 unidades mínimas. */
+static int total_itinerario_wei(cJSON *rec, unsigned char saida[32]) {
+    uint64_t centavos = 0;
+    cJSON *rota = cJSON_GetObjectItemCaseSensitive(rec, "rota");
+    cJSON *r;
+    if (!cJSON_IsArray(rota) || cJSON_GetArraySize(rota) < 1) return 0;
+
+    cJSON_ArrayForEach(r, rota) {
+        int emp = (int)jnum(r, "empresa", 0);
+        int idLocal = (int)jnum(r, "idTrecho", -1);
+        cJSON *participantes = cJSON_GetObjectItemCaseSensitive(rec, "participantes");
+        cJSON *part = NULL, *p;
+        cJSON_ArrayForEach(p, participantes) {
+            if ((int)jnum(p, "empresa", 0) == emp) { part = p; break; }
+        }
+        if (!part) return 0;
+        cJSON *detalhes = cJSON_GetObjectItemCaseSensitive(part, "detalhes");
+        cJSON *d = NULL, *it;
+        cJSON_ArrayForEach(it, detalhes) {
+            if ((int)jnum(it, "idTrecho", -1) == idLocal) { d = it; break; }
+        }
+        if (!d) return 0;
+        double preco = jnum(d, "preco", -1.0);
+        if (!isfinite(preco) || preco <= 0.0) return 0;
+        long double centavos_ld = roundl((long double)preco * 100.0L);
+        if (centavos_ld <= 0.0L || centavos_ld > (long double)UINT64_MAX ||
+            fabsl((long double)preco * 100.0L - centavos_ld) > 0.001L) return 0;
+        uint64_t parcela = (uint64_t)centavos_ld;
+        if (UINT64_MAX - centavos < parcela) return 0;
+        centavos += parcela;
+    }
+    if (centavos == 0) return 0;
+
+    memset(saida, 0, 32);
+    for (int i = 0; i < 8; ++i) {
+        saida[31 - i] = (unsigned char)(centavos & 0xffU);
+        centavos >>= 8;
+    }
+    /* Multiplica por 10^16 sem depender de uma extensão uint256 do compilador. */
+    for (int etapa = 0; etapa < 16; ++etapa) {
+        unsigned int carry = 0;
+        for (int i = 31; i >= 0; --i) {
+            unsigned int v = (unsigned int)saida[i] * 10U + carry;
+            saida[i] = (unsigned char)(v & 0xffU);
+            carry = v >> 8;
+        }
+        if (carry != 0) return 0;
+    }
+    return 1;
+}
+
+static int hex_igual(const char *a, const char *b) {
+    if (!a || !b || strlen(a) != strlen(b)) return 0;
+    return strcasecmp(a, b) == 0;
+}
+
+static int recibo_tem_evento_reservation_funded(cJSON *recibo, const char *reservation_id,
+                                                const char *passageiro, const unsigned char total_wei[32]) {
+    static const char assinatura_evento[] = "ReservationFunded(bytes32,address,uint256,uint64)";
+    unsigned char topic_hash[32];
+    char topic0[67], topic_passageiro[67], amount_hex[67];
+    unsigned char passageiro_bytes[20];
+    if (!carteira_keccak256((const unsigned char *)assinatura_evento,
+                            sizeof(assinatura_evento) - 1, topic_hash)) return 0;
+    bytes_para_hex_0x(topic_hash, sizeof(topic_hash), topic0, sizeof(topic0));
+    if (!carteira_endereco_para_bytes(passageiro, passageiro_bytes)) return 0;
+    topic_passageiro[0] = '0';
+    topic_passageiro[1] = 'x';
+    /* 12 bytes de padding à esquerda + endereço de 20 bytes. */
+    memset(topic_passageiro + 2, '0', 24);
+    static const char hexd[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(passageiro_bytes); ++i) {
+        topic_passageiro[26 + i * 2] = hexd[passageiro_bytes[i] >> 4];
+        topic_passageiro[27 + i * 2] = hexd[passageiro_bytes[i] & 0x0f];
+    }
+    topic_passageiro[66] = '\0';
+    bytes_para_hex_0x(total_wei, 32, amount_hex, sizeof(amount_hex));
+
+    cJSON *logs = cJSON_GetObjectItemCaseSensitive(recibo, "logs"), *log;
+    cJSON_ArrayForEach(log, logs) {
+        const char *address = jstr(log, "address");
+        if (!address || strcasecmp(address, besuEscrowAddress) != 0) continue;
+        cJSON *topics = cJSON_GetObjectItemCaseSensitive(log, "topics");
+        if (!cJSON_IsArray(topics) || cJSON_GetArraySize(topics) < 3) continue;
+        const char *t0 = cJSON_GetStringValue(cJSON_GetArrayItem(topics, 0));
+        const char *t1 = cJSON_GetStringValue(cJSON_GetArrayItem(topics, 1));
+        const char *t2 = cJSON_GetStringValue(cJSON_GetArrayItem(topics, 2));
+        const char *data = jstr(log, "data");
+        if (!hex_igual(t0, topic0) || !hex_igual(t1, reservation_id) ||
+            !hex_igual(t2, topic_passageiro) || !data || strlen(data) < 130) continue;
+        char total_log[67];
+        memcpy(total_log, data, 66);
+        total_log[66] = '\0';
+        if (hex_igual(total_log, amount_hex)) {
+            OPENSSL_cleanse(topic_hash, sizeof(topic_hash));
+            OPENSSL_cleanse(passageiro_bytes, sizeof(passageiro_bytes));
+            return 1;
+        }
+    }
+    OPENSSL_cleanse(topic_hash, sizeof(topic_hash));
+    OPENSSL_cleanse(passageiro_bytes, sizeof(passageiro_bytes));
+    return 0;
+}
+
+/* Retornos: 1 = escrow confirmado; 0 = ainda pendente (RPC/mineração); -1 = falha definitiva. */
+static int besu_confirmar_escrow(cJSON *registro, const char *tx_id) {
+    cJSON *bc = cJSON_GetObjectItemCaseSensitive(registro, "blockchain");
+    if (!besuObrigatorio) return 1;
+    if (!cJSON_IsObject(bc)) return -1;
+
+    const char *reservation_id = jstr(bc, "reservationId");
+    const char *passageiro = jstr(bc, "passenger");
+    const char *raw = jstr(bc, "rawTransaction");
+    if (!texto_hex_valido(reservation_id, 64) || !carteira_endereco_validar(passageiro) ||
+        !raw || strncmp(raw, "0x", 2) != 0 || strlen(raw) < 6 || strlen(raw) > 131074 ||
+        (strlen(raw) & 1U) != 0) {
+        log_mensagem(LOG_ERROR, "Tx %s: dados blockchain ausentes ou invalidos", tx_id);
+        json_definir_string(bc, "status", "FALHA_CONFIGURACAO");
+        coordGravar(tx_id, registro);
+        return -1;
+    }
+
+    unsigned char total_wei[32];
+    if (!total_itinerario_wei(registro, total_wei)) {
+        log_mensagem(LOG_ERROR, "Tx %s: nao foi possivel calcular o total VJT dos trechos preparados", tx_id);
+        json_definir_string(bc, "status", "FALHA_VALORES");
+        coordGravar(tx_id, registro);
+        OPENSSL_cleanse(total_wei, sizeof(total_wei));
+        return -1;
+    }
+
+    char hash_local[67];
+    if (!besu_hash_transacao_raw(raw, hash_local)) {
+        json_definir_string(bc, "status", "FALHA_RAW_TX");
+        coordGravar(tx_id, registro);
+        OPENSSL_cleanse(total_wei, sizeof(total_wei));
+        return -1;
+    }
+    const char *hash_salvo = jstr(bc, "txHash");
+    if (hash_salvo && !hex_igual(hash_salvo, hash_local)) {
+        json_definir_string(bc, "status", "FALHA_HASH_DIVERGENTE");
+        coordGravar(tx_id, registro);
+        OPENSSL_cleanse(total_wei, sizeof(total_wei));
+        return -1;
+    }
+    if (!hash_salvo) json_definir_string(bc, "txHash", hash_local);
+    json_definir_string(bc, "status", "PENDENTE");
+    if (!coordGravar(tx_id, registro)) {
+        log_mensagem(LOG_ERROR, "Tx %s: nao foi possivel persistir os dados de submissao Besu", tx_id);
+        OPENSSL_cleanse(total_wei, sizeof(total_wei));
+        return 0;
+    }
+
+    char erro[512] = {0};
+    cJSON *recibo = NULL;
+    if (!besu_obter_recibo(&besuCliente, hash_local, &recibo, erro, sizeof(erro))) {
+        log_mensagem(LOG_WARN, "Tx %s: consulta do recibo Besu pendente: %s", tx_id, erro);
+        OPENSSL_cleanse(total_wei, sizeof(total_wei));
+        return 0;
+    }
+
+    if (!recibo) {
+        char hash_retorno[67] = {0};
+        if (!besu_enviar_transacao_assinada(&besuCliente, raw, hash_retorno, sizeof(hash_retorno), erro, sizeof(erro))) {
+            /* Falha JSON-RPC é determinística, exceto quando o nó diz que já conhece a mesma tx. */
+            if (strstr(erro, "already known") || strstr(erro, "known transaction") ||
+                strstr(erro, "already imported") || strstr(erro, "nonce too low")) {
+                log_mensagem(LOG_INFO, "Tx %s: Besu ja conhece a transacao %s; aguardando recibo", tx_id, hash_local);
+            } else if (strncmp(erro, "erro JSON-RPC:", 14) == 0) {
+                log_mensagem(LOG_ERROR, "Tx %s: Besu rejeitou a transacao de escrow: %s", tx_id, erro);
+                json_definir_string(bc, "status", "FALHA_RPC");
+                coordGravar(tx_id, registro);
+                OPENSSL_cleanse(total_wei, sizeof(total_wei));
+                return -1;
+            } else {
+                log_mensagem(LOG_WARN, "Tx %s: nao foi possivel enviar ao Besu; sera tentado novamente: %s", tx_id, erro);
+                OPENSSL_cleanse(total_wei, sizeof(total_wei));
+                return 0;
+            }
+        } else if (!hex_igual(hash_retorno, hash_local)) {
+            log_mensagem(LOG_ERROR, "Tx %s: hash retornado pelo Besu diverge do hash local", tx_id);
+            json_definir_string(bc, "status", "FALHA_HASH_RPC");
+            coordGravar(tx_id, registro);
+            OPENSSL_cleanse(total_wei, sizeof(total_wei));
+            return -1;
+        }
+
+        long long limite = nowMs() + besuReceiptTimeoutMs;
+        do {
+            usleep(200000);
+            recibo = NULL;
+            if (!besu_obter_recibo(&besuCliente, hash_local, &recibo, erro, sizeof(erro))) {
+                log_mensagem(LOG_WARN, "Tx %s: erro consultando recibo: %s", tx_id, erro);
+                break;
+            }
+        } while (!recibo && nowMs() < limite);
+    }
+
+    if (!recibo) {
+        OPENSSL_cleanse(total_wei, sizeof(total_wei));
+        return 0;
+    }
+
+    const char *status = jstr(recibo, "status");
+    if (!status || (strcmp(status, "0x0") != 0 && strcmp(status, "0x1") != 0)) {
+        cJSON_Delete(recibo);
+        json_definir_string(bc, "status", "FALHA_RECIBO");
+        coordGravar(tx_id, registro);
+        OPENSSL_cleanse(total_wei, sizeof(total_wei));
+        return -1;
+    }
+    if (strcmp(status, "0x0") == 0) {
+        cJSON_Delete(recibo);
+        json_definir_string(bc, "status", "FALHA_EXECUCAO");
+        coordGravar(tx_id, registro);
+        OPENSSL_cleanse(total_wei, sizeof(total_wei));
+        return -1;
+    }
+    if (!recibo_tem_evento_reservation_funded(recibo, reservation_id, passageiro, total_wei)) {
+        /* A transacao foi minerada com sucesso, mas nao comprovou o escrow esperado.
+         * Nao compensamos automaticamente os assentos: pode existir valor bloqueado
+         * on-chain e libera-los criaria risco de vender o mesmo trecho novamente. */
+        cJSON_Delete(recibo);
+        json_definir_string(bc, "status", "INCONSISTENCIA_EVENTO");
+        coordGravar(tx_id, registro);
+        log_mensagem(LOG_ERROR, "Tx %s: recibo bem-sucedido sem ReservationFunded esperado; assentos mantidos bloqueados para reconciliacao", tx_id);
+        OPENSSL_cleanse(total_wei, sizeof(total_wei));
+        return 0;
+    }
+
+    /* Os trechos reservados NO LEDGER devem ser exatamente os trechos reservados no 2PC, na mesma ordem.
+     * Impede que o passageiro pague por outros trechos e ocupe assentos locais. */
+    {
+        unsigned char ids[MAX_TX_TRECHOS][32];
+        size_t nids = 0;
+        cJSON *rota = cJSON_GetObjectItemCaseSensitive(registro, "rota"), *rr;
+        int idsOk = 1;
+        cJSON_ArrayForEach(rr, rota) {
+            int emp = (int)jnum(rr, "empresa", 0), idLocal = (int)jnum(rr, "idTrecho", -1);
+            const char *tid = NULL; cJSON *pp, *dd;
+            cJSON_ArrayForEach(pp, cJSON_GetObjectItemCaseSensitive(registro, "participantes")) {
+                if ((int)jnum(pp, "empresa", 0) != emp) continue;
+                cJSON_ArrayForEach(dd, cJSON_GetObjectItemCaseSensitive(pp, "detalhes"))
+                    if ((int)jnum(dd, "idTrecho", -1) == idLocal) tid = jstr(dd, "trechoIdChain");
+            }
+            if (!tid || nids >= MAX_TX_TRECHOS || strlen(tid) != 66 || vjabi_hex_para_bytes(tid, ids[nids], 32) != 32) { idsOk = 0; break; }
+            nids++;
+        }
+        if (!idsOk || !vjchain_itinerario_confere(reservation_id, (const unsigned char (*)[32])ids, nids)) {
+            cJSON_Delete(recibo);
+            json_definir_string(bc, "status", "INCONSISTENCIA_TRECHOS");
+            coordGravar(tx_id, registro);
+            log_mensagem(LOG_ERROR, "Tx %s: trechos reservados no ledger diferem dos trechos do 2PC; assentos mantidos para reconciliacao", tx_id);
+            OPENSSL_cleanse(total_wei, sizeof(total_wei));
+            return 0;
+        }
+    }
+
+    const char *block_number = jstr(recibo, "blockNumber");
+    json_definir_string(bc, "status", "CONFIRMADA");
+    if (block_number) json_definir_string(bc, "blockNumber", block_number);
+    json_definir_string(bc, "txHash", hash_local);
+    cJSON_Delete(recibo);
+    int persistiu = coordGravar(tx_id, registro);
+    OPENSSL_cleanse(total_wei, sizeof(total_wei));
+    if (!persistiu) return 0;
+    log_mensagem(LOG_INFO, "Tx %s: escrow confirmado no Besu (tx=%s)", tx_id, hash_local);
+    return 1;
+}
+
+
 /* transações com decisão tomada mas ainda sem todos os acks (retransmitidas pela thread de manutenção) */
 static char pend[2048][80];
 static int nPend = 0;
 static pthread_mutex_t pendMutex = PTHREAD_MUTEX_INITIALIZER;
+static int coordRetentar(const char *tx);
+
 static void pendAdicionar(const char *tx) {
     pthread_mutex_lock(&pendMutex);
     int existe = 0;
@@ -1067,6 +1445,7 @@ typedef struct {
     int        commit;
     int        modoDecisao;      /* ABORT, COMMIT ou CANCELAR (compensação já confirmada) */
     cJSON     *rota;             /* [{idGlobal, empresa, idTrecho, origem, destino}] na ordem do itinerário */
+    cJSON     *blockchain;       /* payload assinado do passageiro para reserveItinerary */
 } Ctx;
 typedef struct { Ctx *c; int i; } TArg;
 
@@ -1191,6 +1570,7 @@ static cJSON *coordMontarRegistro(Ctx *c, const char *estado, int finalizada) {
     cJSON_AddStringToObject(j, "destino", c->destinoRota);
     cJSON_AddNumberToObject(j, "idItinerario", c->idItinerario);
     cJSON_AddItemToObject(j, "rota", cJSON_Duplicate(c->rota, 1));
+    if (c->blockchain) cJSON_AddItemToObject(j, "blockchain", cJSON_Duplicate(c->blockchain, 1));
     cJSON *ps = cJSON_AddArrayToObject(j, "participantes");
     for (int i = 0; i < c->nParts; i++) {
         Part *p = &c->parts[i];
@@ -1285,9 +1665,26 @@ int consorcioConfirmarItinerario(cJSON *req, int *idItinOut, char *txOut, size_t
     int n = cJSON_GetArraySize(rota);
     if (n < 1 || n > MAX_TX_TRECHOS) return ITIN_INVALIDO;
 
+    cJSON *blockchain_req = cJSON_GetObjectItemCaseSensitive(req, "blockchain");
+    if (besuObrigatorio) {
+        const char *rid = jstr(blockchain_req, "reservationId");
+        const char *passageiro = jstr(blockchain_req, "passenger");
+        const char *raw = jstr(blockchain_req, "rawTransaction");
+        if (!cJSON_IsObject(blockchain_req) || !texto_hex_valido(rid, 64) ||
+            !carteira_endereco_validar(passageiro) || !raw || strncmp(raw, "0x", 2) != 0 ||
+            strlen(raw) < 6 || strlen(raw) > 131074 || (strlen(raw) & 1U) != 0)
+            return ITIN_INVALIDO;
+    }
+
     Ctx *c = calloc(1, sizeof(Ctx));
+    if (!c) return ITIN_ERRO;
     c->email = email; c->nome = nome; c->origemRota = oR; c->destinoRota = dR;
     c->rota = cJSON_CreateArray();
+    if (besuObrigatorio) {
+        c->blockchain = cJSON_Duplicate(blockchain_req, 1);
+        if (!c->blockchain) { cJSON_Delete(c->rota); cJSON_Delete(c->blockchain); free(c); return ITIN_ERRO; }
+        json_definir_string(c->blockchain, "status", "AGUARDANDO_2PC");
+    }
     int ids[MAX_TX_TRECHOS];
     const char *prevDestino = NULL;
     int rc = ITIN_OK;
@@ -1328,7 +1725,7 @@ int consorcioConfirmarItinerario(cJSON *req, int *idItinOut, char *txOut, size_t
         cJSON_AddStringToObject(r, "destino", d);
         cJSON_AddItemToArray(c->rota, r);
     }
-    if (rc != ITIN_OK) { cJSON_Delete(c->rota); free(c); return rc; }
+    if (rc != ITIN_OK) { cJSON_Delete(c->rota); cJSON_Delete(c->blockchain); free(c); return rc; }
 
     /* 2. identificador, prioridade (timestamp de Lamport) e registro durável PREPARANDO */
     unsigned s = __sync_fetch_and_add(&seqTx, 1);
@@ -1342,7 +1739,7 @@ int consorcioConfirmarItinerario(cJSON *req, int *idItinOut, char *txOut, size_t
     cJSON *rec = coordMontarRegistro(c, "PREPARANDO", 0);
     int gravou = coordGravar(c->txId, rec);
     cJSON_Delete(rec);
-    if (!gravou) { log_mensagem(LOG_ERROR, "Tx %s: falha ao gravar o registro do coordenador", c->txId); cJSON_Delete(c->rota); free(c); return ITIN_ERRO; }
+    if (!gravou) { log_mensagem(LOG_ERROR, "Tx %s: falha ao gravar o registro do coordenador", c->txId); cJSON_Delete(c->rota); cJSON_Delete(c->blockchain); free(c); return ITIN_ERRO; }
 
     /* 3. FASE 1: PREPARE em paralelo a todas as empresas envolvidas */
     long long tIniPrepare = nowMs();
@@ -1374,6 +1771,7 @@ int consorcioConfirmarItinerario(cJSON *req, int *idItinOut, char *txOut, size_t
         pthread_mutex_unlock(&coordDecisaoMutex);
         log_mensagem(LOG_ERROR, "Tx %s: registro do coordenador ausente/invalido; decisao bloqueada por seguranca", c->txId);
         cJSON_Delete(c->rota);
+        cJSON_Delete(c->blockchain);
         free(c);
         return ITIN_ERRO;
     }
@@ -1411,6 +1809,7 @@ int consorcioConfirmarItinerario(cJSON *req, int *idItinOut, char *txOut, size_t
                     pthread_mutex_unlock(&coordDecisaoMutex);
                     log_mensagem(LOG_ERROR, "Tx %s: falha ao persistir COMMIT e ABORT; participantes resolverao por timeout/recuperacao", c->txId);
                     cJSON_Delete(c->rota);
+                    cJSON_Delete(c->blockchain);
                     free(c);
                     return ITIN_ERRO;
                 }
@@ -1419,6 +1818,7 @@ int consorcioConfirmarItinerario(cJSON *req, int *idItinOut, char *txOut, size_t
                 pthread_mutex_unlock(&coordDecisaoMutex);
                 log_mensagem(LOG_ERROR, "Tx %s: falha ao persistir decisao ABORT", c->txId);
                 cJSON_Delete(c->rota);
+                cJSON_Delete(c->blockchain);
                 free(c);
                 return ITIN_ERRO;
             }
@@ -1426,7 +1826,7 @@ int consorcioConfirmarItinerario(cJSON *req, int *idItinOut, char *txOut, size_t
     }
 
     if (rec == NULL) rec = coordLer(c->txId);
-    if (c->commit && rec) finalizarItinerario(c->txId, rec);
+    if (c->commit && rec && !besuObrigatorio) finalizarItinerario(c->txId, rec);
     log_mensagem(LOG_INFO, "Tx %s decisao=%s (prio=%llu.%d, %d empresa(s))", c->txId,
                  c->commit ? "COMMIT" : "ABORT", (unsigned long long)c->prio.ts, c->prio.empresa, c->nParts);
     pontoDeFalha("coord_apos_decisao");
@@ -1454,15 +1854,29 @@ int consorcioConfirmarItinerario(cJSON *req, int *idItinOut, char *txOut, size_t
             if (pPersistido)
                 cJSON_ReplaceItemInObject(pPersistido, "ack", cJSON_CreateBool(c->parts[i].ack));
         }
-        if (todosAck) cJSON_ReplaceItemInObject(rec2, "finalizada", cJSON_CreateTrue());
+        if (todosAck && !besuObrigatorio) cJSON_ReplaceItemInObject(rec2, "finalizada", cJSON_CreateTrue());
         coordGravar(c->txId, rec2);
         cJSON_Delete(rec2);
     }
-    if (!todosAck) pendAdicionar(c->txId);
+    if (!todosAck || (besuObrigatorio && c->commit && !compensado)) pendAdicionar(c->txId);
     pthread_mutex_unlock(&coordDecisaoMutex);
 
-    /* 6. resultado para o passageiro */
-    if (c->commit && !compensado) rc = ITIN_OK;
+    /* Para o modo Besu, só concluímos o itinerário depois dos ACKs locais e do recibo
+     * ReservationFunded. A thread de manutenção repete a operação se o bloco ainda não minerou. */
+    if (besuObrigatorio && c->commit && !compensado) {
+        (void)coordRetentar(c->txId);
+        cJSON *estado_final = coordLer(c->txId);
+        cJSON *bc_final = cJSON_GetObjectItemCaseSensitive(estado_final, "blockchain");
+        const char *bc_status = jstr(bc_final, "status");
+        const char *estado_coord = jstr(estado_final, "estado");
+        if (bc_status && strcmp(bc_status, "CONFIRMADA") == 0 && estado_coord && strcmp(estado_coord, "COMMIT") == 0)
+            rc = ITIN_OK;
+        else if (estado_coord && strcmp(estado_coord, "ABORT") == 0)
+            rc = ITIN_ERRO;
+        else
+            rc = ITIN_PENDENTE;
+        cJSON_Delete(estado_final);
+    } else if (c->commit && !compensado) rc = ITIN_OK;
     else {
         rc = ITIN_ERRO;
         const char *mot = NULL;
@@ -1484,6 +1898,7 @@ int consorcioConfirmarItinerario(cJSON *req, int *idItinOut, char *txOut, size_t
     cJSON_Delete(rec);
     for (int i = 0; i < c->nParts; i++) cJSON_Delete(c->parts[i].detalhes);
     cJSON_Delete(c->rota);
+    cJSON_Delete(c->blockchain);
     free(c);
     return rc;
 }
@@ -1495,6 +1910,44 @@ static int dataConfere(const char *filtro, const char *dataTrecho) {
 }
 
 /* item no formato entregue ao cliente (id = id que o cliente deve devolver em confirmar_itinerario) */
+/* Resumo da reputação de uma carteira, com cache curto (evita uma chamada RPC por item de busca).
+ * A fonte é SEMPRE o ledger; o cache só dura REP_CACHE_S segundos. */
+#define REP_CACHE_N 64
+#define REP_CACHE_S 5
+static struct { char w[43]; time_t ate; cJSON *resumo; } repCache[REP_CACHE_N];
+static pthread_mutex_t repCacheMutex = PTHREAD_MUTEX_INITIALIZER;
+
+static cJSON *reputacaoResumo(const char *wallet) {
+    if (!vjchain_habilitado() || !carteira_endereco_validar(wallet)) return NULL;
+    time_t agora = time(NULL);
+    pthread_mutex_lock(&repCacheMutex);
+    for (int i = 0; i < REP_CACHE_N; i++)
+        if (repCache[i].resumo && strcasecmp(repCache[i].w, wallet) == 0 && repCache[i].ate > agora) {
+            cJSON *c = cJSON_Duplicate(repCache[i].resumo, 1);
+            pthread_mutex_unlock(&repCacheMutex);
+            return c;
+        }
+    pthread_mutex_unlock(&repCacheMutex);
+
+    cJSON *req = cJSON_CreateObject();
+    cJSON_AddStringToObject(req, "consulta", "reputacao");
+    cJSON_AddStringToObject(req, "endereco", wallet);
+    cJSON *full = vjchain_consultar(req);
+    cJSON_Delete(req);
+    if (!full || cJSON_GetObjectItemCaseSensitive(full, "erro")) { cJSON_Delete(full); return NULL; }
+    cJSON_DeleteItemFromObjectCaseSensitive(full, "registros");   /* só o resumo vai na busca */
+
+    pthread_mutex_lock(&repCacheMutex);
+    int slot = 0;
+    for (int i = 0; i < REP_CACHE_N; i++) if (!repCache[i].resumo || repCache[i].ate < repCache[slot].ate) slot = i;
+    cJSON_Delete(repCache[slot].resumo);
+    snprintf(repCache[slot].w, sizeof(repCache[slot].w), "%s", wallet);
+    repCache[slot].ate = agora + REP_CACHE_S;
+    repCache[slot].resumo = cJSON_Duplicate(full, 1);
+    pthread_mutex_unlock(&repCacheMutex);
+    return full;
+}
+
 static cJSON *itemGateway(cJSON *pub, int empresa) {
     cJSON *o = cJSON_CreateObject();
     int local = (int)jnum(pub, "idTrecho", -1);
@@ -1504,6 +1957,14 @@ static cJSON *itemGateway(cJSON *pub, int empresa) {
     for (size_t i = 0; i < 5; i++) { const char *v = jstr(pub, campos[i]); if (v) cJSON_AddStringToObject(o, campos[i], v); }
     cJSON_AddNumberToObject(o, "capacidade", jnum(pub, "capacidade", 0));
     cJSON_AddNumberToObject(o, "preco", jnum(pub, "preco", 0));
+    const char *tid = jstr(pub, "trechoIdChain"), *w = jstr(pub, "walletMotorista"), *pe = jstr(pub, "partidaEpoch");
+    if (tid) cJSON_AddStringToObject(o, "trechoIdChain", tid);
+    if (pe) cJSON_AddStringToObject(o, "partidaEpoch", pe);
+    if (w) {
+        cJSON_AddStringToObject(o, "walletMotorista", w);
+        cJSON *rep = reputacaoResumo(w);       /* nota pública do motorista, lida do ledger */
+        if (rep) cJSON_AddItemToObject(o, "reputacao", rep);
+    }
     return o;
 }
 
@@ -1534,7 +1995,7 @@ cJSON *listarTrechosConsorcio(const char *data) {
     for (int i = 0; i < limite; i++) {
         cJSON *t = lerTrecho(i);
         if (!t) continue;
-        if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(t, "cancelando")) &&
+        if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(t, "cancelando")) && trechoRegistradoNaChain(t) &&
             (int)jnum(t, "capacidade", 0) > 0 && dataConfere(data, jstr(t, "data"))) {
             cJSON *pub = trechoPublico(t, 0);
             cJSON_AddItemToArray(saida, itemGateway(pub, empresaId));
@@ -1642,7 +2103,9 @@ static void recuperarCoordenador(void) {
             abortadas++;
         }
         if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec, "finalizada"))) { pendAdicionar(tx); retransmitir++; }
-        if (est && strcmp(est, "COMMIT") == 0 && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec, "itinerarioGravado")))
+        int possui_escrow = cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(rec, "blockchain"));
+        if (est && strcmp(est, "COMMIT") == 0 && (!besuObrigatorio || !possui_escrow) &&
+            !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec, "itinerarioGravado")))
             finalizarItinerario(tx, rec);
         if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec, "compensando")))
             cancelarItinerarioCompensado(idItin, "participante abortou por timeout; reservas desfeitas");
@@ -1659,6 +2122,7 @@ static int coordRetentarInterno(const char *tx) {
     const char *est = jstr(rec, "estado");
     int commit = est && strcmp(est, "COMMIT") == 0;
     int comp = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec, "compensando"));
+    int requer_besu = besuObrigatorio && cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(rec, "blockchain"));
     int modo = commit ? MODO_COMMIT : (comp ? MODO_CANCELAR : MODO_ABORT);
     int todos = 1, mudou = 0, conflitos[MAX_PEERS + 1], nConf = 0;
     cJSON *p;
@@ -1677,10 +2141,28 @@ static int coordRetentarInterno(const char *tx) {
         cJSON_Delete(rec);
         return 0;
     }
+    if (todos && commit && requer_besu) {
+        int bc_rc = besu_confirmar_escrow(rec, tx);
+        if (bc_rc < 0) {
+            log_mensagem(LOG_ERROR, "Tx %s: escrow rejeitado; iniciando compensacao dos assentos", tx);
+            compensar(tx, rec, NULL, 0);
+            cJSON_Delete(rec);
+            return 0;
+        }
+        if (bc_rc == 0) {
+            /* A transação pode já estar no mempool. Não abortamos os assentos por timeout de RPC:
+             * a mesma raw transaction será consultada/retransmitida no próximo ciclo. */
+            todos = 0;
+        } else {
+            if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec, "itinerarioGravado")))
+                finalizarItinerario(tx, rec);
+        }
+    }
     if (todos && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec, "finalizada"))) {
         cJSON_ReplaceItemInObject(rec, "finalizada", cJSON_CreateTrue());
         mudou = 1;
-        log_mensagem(LOG_INFO, "Tx %s finalizada (todos os participantes confirmaram o %s)", tx, commit ? "COMMIT" : (comp ? "CANCELAMENTO" : "ABORT"));
+        log_mensagem(LOG_INFO, "Tx %s finalizada (participantes e%s)", tx,
+                     requer_besu && commit ? " escrow confirmados no Besu" : (commit ? " COMMIT confirmados" : (comp ? " CANCELAMENTO confirmados" : " ABORT confirmados")));
     }
     if (mudou) coordGravar(tx, rec);
     cJSON_Delete(rec);
@@ -1713,6 +2195,26 @@ static int coordenadorCancelarTx(const char *tx, const char *motivo) {
 
     const char *estado = jstr(rec, "estado");
     int precisaGravar = 0;
+
+    /* Regras de cancelamento (reembolso/retenção) são aplicadas PELA REDE. Com um escrow on-chain, só liberamos os
+     * assentos locais depois que o ledger registrou o cancelamento do itinerário:
+     *   - passageiro: a transação cancelReservation (assinada por ele) já foi confirmada;
+     *   - motorista: o trecho foi cancelado no registro e a rede devolve 100% (cancelarPorTrechoCancelado).
+     * Nenhum servidor de empresa decide quanto é devolvido. */
+    if (besuObrigatorio && cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(rec, "blockchain"))) {
+        const char *rid = jstr(cJSON_GetObjectItemCaseSensitive(rec, "blockchain"), "reservationId");
+        const char *bst = jstr(cJSON_GetObjectItemCaseSensitive(rec, "blockchain"), "status");
+        if (bst && strcmp(bst, "CONFIRMADA") == 0) {
+            if (vjchain_status_itinerario(rid) == 1) vjchain_processar_cancelamento(rid); /* trecho cancelado -> reembolso */
+            if (vjchain_status_itinerario(rid) != 3) {
+                log_mensagem(LOG_WARN, "Tx %s: cancelamento local recusado; o itinerario ainda nao foi cancelado no ledger", tx);
+                cJSON_Delete(rec);
+                pthread_mutex_unlock(&coordDecisaoMutex);
+                return 0;
+            }
+            vjchain_processar_cancelamento(rid);                                           /* registra cancelamento tardio, se houver */
+        }
+    }
 
     if (estado && strcmp(estado, "COMMIT") == 0) {
         /* COMMIT já foi decidido: a remoção exige compensação explícita em cada participante. */
@@ -1818,6 +2320,15 @@ static cJSON *montarReservaCliente(cJSON *rec, cJSON *rota) {
     cJSON_AddStringToObject(item, "destino", destino ? destino : "-");
     cJSON_AddNumberToObject(item, "capacidade", detalhe ? jnum(detalhe, "capacidade", 0) : 0);
     cJSON_AddNumberToObject(item, "preco", detalhe ? jnum(detalhe, "preco", 0) : 0);
+    {
+        const char *rid = jstr(cJSON_GetObjectItemCaseSensitive(rec, "blockchain"), "reservationId");
+        if (rid) cJSON_AddStringToObject(item, "reservationId", rid);
+        const char *tid = detalhe ? jstr(detalhe, "trechoIdChain") : NULL, *w = detalhe ? jstr(detalhe, "walletMotorista") : NULL;
+        if (tid) cJSON_AddStringToObject(item, "trechoIdChain", tid);
+        if (w) cJSON_AddStringToObject(item, "walletMotorista", w);
+        const char *txid = jstr(rec, "txId");
+        if (txid) cJSON_AddStringToObject(item, "idTransacao", txid);
+    }
     return item;
 }
 
@@ -1838,7 +2349,11 @@ cJSON *consorcioListarReservasCliente(const char *emailCliente) {
         if (!rec) continue;
         const char *estado = jstr(rec, "estado");
         const char *email = jstr(rec, "emailCliente");
-        if (estado && strcmp(estado, "COMMIT") == 0 && email && strcmp(email, emailCliente) == 0 &&
+        cJSON *bc = cJSON_GetObjectItemCaseSensitive(rec, "blockchain");
+        const char *bc_status = jstr(bc, "status");
+        int tem_escrow = cJSON_IsObject(bc);
+        int escrow_ok = !besuObrigatorio || !tem_escrow || (bc_status && strcmp(bc_status, "CONFIRMADA") == 0);
+        if (estado && strcmp(estado, "COMMIT") == 0 && email && strcmp(email, emailCliente) == 0 && escrow_ok &&
             !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec, "compensando"))) {
             cJSON *rota = cJSON_GetObjectItemCaseSensitive(rec, "rota"), *r;
             cJSON_ArrayForEach(r, rota) {
@@ -2051,7 +2566,11 @@ static void *rotinaManutencao(void *arg) {
         char copia[256][80];
         int nc = 0;
         pthread_mutex_lock(&pendMutex);
-        for (int i = 0; i < nPend && nc < 256; i++) snprintf(copia[nc++], 80, "%s", pend[i]);
+        for (int i = 0; i < nPend && nc < 256; i++) {
+            memcpy(copia[nc], pend[i], sizeof(copia[nc]));
+            copia[nc][sizeof(copia[nc]) - 1] = '\0';
+            nc++;
+        }
         pthread_mutex_unlock(&pendMutex);
         for (int i = 0; i < nc; i++) {
             if (!coordRetentar(copia[i])) continue;
@@ -2078,6 +2597,31 @@ int consorcioIniciar(void) {
     modoTeste        = envInt("MODO_TESTE", 0);
     testePausaDecisaoMs = modoTeste ? envInt("TEST_PAUSE_BEFORE_DECISION_MS", 0) : 0;
     if (testePausaDecisaoMs < 0 || testePausaDecisaoMs > 10000) testePausaDecisaoMs = 0;
+    besuObrigatorio = envInt("VAIJUNTO_BESU_ENABLED", 0) == 1;
+    if (besuObrigatorio) {
+        const char *rpc = getenv("BESU_RPC_URL");
+        const char *escrow = getenv("BESU_ESCROW_ADDRESS");
+        char erro_besu[256] = {0};
+        uint64_t chain_id_real = 0;
+        if (!rpc || !*rpc || !escrow || !carteira_endereco_validar(escrow) ||
+            !envUint64("BESU_CHAIN_ID", &besuChainIdConfigurado) ||
+            !besu_cliente_inicializar(&besuCliente, rpc, 10000) ||
+            !besu_obter_chain_id(&besuCliente, &chain_id_real, erro_besu, sizeof(erro_besu)) ||
+            chain_id_real != besuChainIdConfigurado) {
+            log_mensagem(LOG_ERROR, "Besu habilitado, mas configuracao/RPC/chainId invalido: %s", erro_besu);
+            if (besuCliente.url) besu_cliente_destruir(&besuCliente);
+            return 0;
+        }
+        snprintf(besuEscrowAddress, sizeof(besuEscrowAddress), "%s", escrow);
+        besuReceiptTimeoutMs = envInt("BESU_RECEIPT_TIMEOUT_MS", besuReceiptTimeoutMs);
+        if (besuReceiptTimeoutMs < 1000 || besuReceiptTimeoutMs > 60000) besuReceiptTimeoutMs = 8000;
+        if (!vjchain_iniciar()) {
+            log_mensagem(LOG_ERROR, "Besu habilitado, mas faltam VAIJUNTO_TOKEN_ADDRESS / VAIJUNTO_REGISTRO_ADDRESS / VAIJUNTO_REPUTACAO_ADDRESS");
+            return 0;
+        }
+        log_mensagem(LOG_INFO, "Integracao Besu ativa | chainId=%llu | escrow=%s | rpc=%s",
+                     (unsigned long long)besuChainIdConfigurado, besuEscrowAddress, rpc);
+    }
     mkdir(DIR_TX, 0755);
     lamportIniciar("ArquivoID/lamport.txt");
     carregarPeers();
@@ -2148,6 +2692,15 @@ static cJSON *coordStatusJson(const char *tx) {
     const char *e = jstr(rec, "estado");
     cJSON_AddStringToObject(o, "decisao", (e && !strcmp(e, "PREPARANDO")) ? "PENDENTE" : (e ? e : "ABORT"));
     cJSON_AddBoolToObject(o, "finalizada", cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec, "finalizada")));
+    cJSON *bc = cJSON_GetObjectItemCaseSensitive(rec, "blockchain");
+    if (cJSON_IsObject(bc)) {
+        cJSON *bcs = cJSON_AddObjectToObject(o, "blockchain");
+        const char *campos_bc[] = { "status", "reservationId", "txHash", "blockNumber" };
+        for (size_t i = 0; i < sizeof(campos_bc) / sizeof(campos_bc[0]); ++i) {
+            const char *v = jstr(bc, campos_bc[i]);
+            if (v) cJSON_AddStringToObject(bcs, campos_bc[i], v);
+        }
+    }
     cJSON *tr = cJSON_AddArrayToObject(o, "trechos"), *r;
     cJSON_ArrayForEach(r, cJSON_GetObjectItemCaseSensitive(rec, "rota")) {
         cJSON *t = cJSON_CreateObject();
@@ -2272,7 +2825,7 @@ enum MHD_Result consorcioHandlerRest(void *cls, struct MHD_Connection *conn, con
             if (!t) continue;
             const char *o = jstr(t, "origem"), *d = jstr(t, "destino");
             int ok = (!fo || (o && !strcasecmp(o, fo))) && (!fd || (d && !strcasecmp(d, fd))) && dataConfere(fdata, jstr(t, "data"))
-                     && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(t, "cancelando"))
+                     && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(t, "cancelando")) && trechoRegistradoNaChain(t)
                      && (!(disp && !strcmp(disp, "true")) || jnum(t, "capacidade", 0) > 0);
             if (ok) cJSON_AddItemToArray(arr, trechoPublico(t, aud != NULL));
             cJSON_Delete(t);

@@ -1,176 +1,176 @@
-# VAIJUNTO — camada Hyperledger Besu
+# VAIJUNTO — ledger distribuído (Hyperledger Besu)
 
-Este diretório descreve a primeira camada de blockchain adicionada à versão C do consórcio. O sistema de empresas, a API REST entre servidores e o Two-Phase Commit (2PC) continuam sendo a base das reservas de assentos. A blockchain passa a ser a fonte compartilhada dos créditos, do escrow dos itinerários e do histórico de reputação.
+> Detalhamento técnico dos contratos e fluxos. O README principal (`README.md`) segue o barema e traz o roteiro de execução com a rede Besu em vários computadores (`besu-rede/`).
 
-## 1. Arquitetura
+Nesta versão **o dinheiro, os trechos e a conduta dos usuários não pertencem a nenhuma empresa**: ficam num ledger
+Besu (QBFT) replicado entre as empresas. Os servidores C continuam coordenando o 2PC dos assentos, mas **não guardam
+saldos, pagamentos nem reputação, e não têm poder para alterá-los**.
 
-- **Hyperledger Besu + QBFT:** rede permissionada com validadores do consórcio. O Quickstart de desenvolvimento fornece quatro validadores e um nó RPC não validador. Em produção, cada empresa deve consultar seu próprio nó RPC; compartilhar um único `rpcnode` é aceitável para a demonstração local, mas cria um ponto único de acesso.
-- **ConsortiumMultisig:** governança com múltiplas assinaturas. No exemplo, as três empresas são signatárias e duas aprovações são exigidas para emissão de tokens e alteração das regras do escrow.
-- **VaiJuntoToken (VJT):** token fungível ERC-20 compatível, com 18 casas decimais e emissão limitada por um teto fixo.
-- **VaiJuntoEscrow:** bloqueia o valor integral no momento da reserva, recebe confirmações de conclusão e paga os motoristas numa única transação EVM.
-- **VaiJuntoReputation:** registra avaliações e ocorrências em histórico append-only, com autoria vinculada a `msg.sender` e evidências referenciadas por hash.
-- **src/Blockchain/besu_client.c:** cliente JSON-RPC para o servidor C. Ele consulta chain ID/bloco/contratos e transmite transações já assinadas.
+## 1. Visão geral
 
-## 2. Governança e identidades
-
-Os três endereços de `CONSORTIUM_SIGNERS` devem ser carteiras de governança das empresas, não endereços dos validadores Besu. O contrato multisig exige duas aprovações de três para as operações administrativas. O quarto validador do QBFT participa do consenso da rede, não da autorização financeira.
-
-Os endereços Ethereum identificam as contas no ledger. E-mail, senha, nome completo e outros dados pessoais continuam fora da blockchain. Cada usuário precisa ter uma carteira Ethereum cuja chave privada seja controlada pelo próprio usuário. O Besu não gerencia contas ou chaves privadas e a API aceita transações assinadas via `eth_sendRawTransaction`.
-
-**Importante:** as carteiras Ed25519/EdDSA criadas com `libsodium` no código C anterior não assinam transações Ethereum. Para operar VJT, será necessário acrescentar uma chave secp256k1/ECDSA por usuário (ou usar carteira externa) e vincular o endereço Ethereum ao cadastro local. Não reutilize chaves privadas dos validadores como carteiras de usuários.
-
-## 3. Contratos
-
-### VaiJuntoToken
-
-- Símbolo `VJT`, 18 casas decimais.
-- `transfer`, `approve` e `transferFrom` para movimentação e autorização do escrow.
-- `mint` só pode ser chamado pelo endereço `ConsortiumMultisig`.
-- O limite de emissão (`cap`) é definido no deploy.
-
-### VaiJuntoEscrow
-
-Para criar uma reserva, o passageiro primeiro aprova o contrato de escrow no token (`approve(escrow, total)`) e depois chama `reserveItinerary` com:
-
-- ID único `bytes32` do itinerário/2PC;
-- uma carteira de motorista para cada trecho;
-- valor de cada trecho em unidades mínimas do VJT;
-- horário previsto de partida em Unix timestamp;
-- uma assinatura EIP-712 de cada motorista aceitando aquele trecho, passageiro, valor e partida.
-
-As assinaturas dos motoristas impedem que o passageiro indique unilateralmente um endereço como recebedor sem que o dono da carteira tenha aceitado aquele pagamento. A assinatura é vinculada ao chain ID e ao endereço do contrato, evitando reutilização em outra rede/contrato. O tipo EIP-712 assinado é:
-
-```javascript
-const domain = {
-  name: "VAIJUNTOEscrow",
-  version: "1",
-  chainId,
-  verifyingContract: escrowAddress,
-};
-const types = {
-  DriverAcceptance: [
-    { name: "reservationId", type: "bytes32" },
-    { name: "passenger", type: "address" },
-    { name: "driver", type: "address" },
-    { name: "amount", type: "uint256" },
-    { name: "departureAt", type: "uint64" },
-  ],
-};
-const value = { reservationId, passenger, driver, amount, departureAt };
-const signature = await carteiraMotorista.signTypedData(domain, types, value);
+```
+ passageiro / motorista (cliente C)            empresa N (servidor C)                    rede Besu (todas as empresas)
+ ┌─────────────────────────────┐   JSON/TCP   ┌──────────────────────────┐  JSON-RPC   ┌──────────────────────────────┐
+ │ carteira secp256k1 local    │ ───────────► │ 2PC de assentos (REST)   │ ──────────► │ VaiJuntoToken      (VJT)     │
+ │ ASSINA cada operação        │  tx assinada │ repassa a tx assinada    │             │ VaiJuntoRegistro   (trechos) │
+ │ (a chave nunca sai do cliente)│ ◄───────── │ consulta o ledger        │ ◄────────── │ VaiJuntoEscrow     (dinheiro)│
+ └─────────────────────────────┘   resultado  └──────────────────────────┘   eth_call  │ VaiJuntoReputation (conduta) │
+                                                                                         │ ConsortiumMultisig (governo) │
+                                                                                         └──────────────────────────────┘
+ auditor (scripts/auditar.js) ───────────────────────────────────────────────────────────► direto no nó, sem empresa
 ```
 
-O passageiro então chama `token.approve(escrowAddress, total)` e `escrow.reserveItinerary(reservationId, driverWallets, amounts, departureAt, driverApprovals)`.
+Cada cliente continua usando **a interface da sua própria empresa**; a empresa só repassa (`bc_enviar`) a transação já
+assinada. Se uma empresa tentar fraudar, não consegue assinar por ninguém e qualquer outra empresa vê o ledger igual.
 
-O total é transferido para o contrato e fica bloqueado. Cada motorista chama `markSegmentCompleted` para cada trecho que dirigiu (o mesmo motorista pode aparecer em mais de um trecho); o passageiro chama `confirmPassengerCompletion` quando confirma a conclusão de todo o itinerário. Depois dessas confirmações, qualquer participante pode chamar `releasePayment`. Os pagamentos a todos os motoristas acontecem na mesma transação EVM: se uma transferência falhar, todas são revertidas.
+## 2. Contratos (`contracts/`)
 
-O passageiro pode chamar `cancelReservation`. O contrato aplica os percentuais e prazos de cancelamento gravados no contrato. O reembolso volta ao passageiro e a retenção é distribuída proporcionalmente entre os motoristas dos trechos. Essa distribuição da retenção é a política demonstrativa escolhida para não criar uma conta financeira central; deve ser validada/ajustada pelo consórcio antes da apresentação.
+| Contrato | Papel |
+|---|---|
+| `VaiJuntoToken` | ERC-20 do VJT (18 casas). Só o multisig emite. `transfer`/`transferFrom` registram posse; saldo subtraído antes de somar ⇒ **sem gasto duplo**. |
+| `VaiJuntoRegistro` | **Livro-razão dos trechos e itinerários.** Cadastro/cancelamento do trecho (assinados pelo motorista) e reserva/conclusão/cancelamento do itinerário (só o escrow escreve). Histórico de eventos append-only, consultável por trecho, itinerário e usuário. |
+| `VaiJuntoEscrow` | Bloqueia o total do itinerário, paga **todos** os motoristas na mesma transação, aplica a política de cancelamento. |
+| `VaiJuntoReputation` | Avaliações, ausências no embarque, cancelamentos tardios e denúncias, **por carteira** (não por empresa). Sem função de editar/apagar. |
+| `ConsortiumMultisig` | Governança 2-de-3 (emissão de VJT, política de cancelamento). |
 
-### VaiJuntoReputation
+### 2.1 Registro de trechos (`VaiJuntoRegistro`)
 
-- O passageiro e os motoristas podem avaliar uns aos outros depois de um itinerário pago.
-- Um participante pode registrar ocorrência sobre outro participante do mesmo itinerário.
-- Cada registro guarda autor, usuário relacionado, tipo, data, ID do itinerário e hash de evidência.
-- Não existem funções de editar ou excluir registros.
-- O hash da evidência comprova a correspondência com um arquivo externo, não a veracidade da denúncia. A blockchain prova quem publicou o registro e que ele não foi alterado; não decide se o relato é verdadeiro.
+| Operação | Quem pode | Evento gravado |
+|---|---|---|
+| `registrarTrecho(empresa, idLocal, origem, destino, partida, vagas, preço)` | qualquer carteira; `msg.sender` vira o **motorista e o destino dos pagamentos** | `TRECHO_CADASTRADO` |
+| `cancelarTrecho(id)` | só o motorista dono | `TRECHO_CANCELADO` |
+| (via escrow) reserva do itinerário | só o escrow | `ITINERARIO_RESERVADO` |
+| (via escrow) motorista conclui o trecho | só o escrow, a pedido do motorista | `TRECHO_CONCLUIDO` |
+| (via escrow) pagamento liberado | só o escrow | `ITINERARIO_CONCLUIDO` |
+| (via escrow) cancelamento | só o escrow | `ITINERARIO_CANCELADO` |
 
-## 4. Implantação na rede Besu
+* `trechoId = keccak256(abi.encode(empresaId, idLocal, motorista))`: ninguém "toma" o id de outro motorista, e qualquer
+  servidor calcula o id sem consultar a cadeia.
+* O **preço e a carteira recebedora vêm do registro**, não do passageiro ⇒ ninguém desvia pagamento nem altera preço.
+* O registro também conta as vagas (`reservados < capacidade`) e impede a mesma pessoa de reservar o mesmo trecho duas
+  vezes: **dupla proteção** além do 2PC local.
+* Consultas: `getTrecho`, `getItinerario`, `eventosDoTrecho`, `eventosDoItinerario`, `eventosDoUsuario`,
+  `trechosDoMotorista`, `itinerariosDoPassageiro`, `itinerariosDoTrecho`, `totalEventos/getEvento`.
 
-A rede gerada pelo Besu Quickstart normalmente expõe JSON-RPC em `http://localhost:8545`. Verifique o chain ID real antes de configurar o Hardhat:
+### 2.2 Escrow (`VaiJuntoEscrow`)
 
-```bash
-curl -s -X POST http://localhost:8545 \
-  -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}'
-```
+1. `reserveItinerary(reservationId, trechoIds[])` — o passageiro (com `approve` prévio) trava o total; o registro valida
+   trechos ativos/vagas e devolve motoristas e preços.
+2. `markSegmentCompleted(reservationId, i)` — cada motorista conclui **só o seu trecho**, e só depois da partida dele.
+3. `confirmPassengerCompletion(reservationId)` — o passageiro confirma, só depois da partida.
+4. `releasePayment(reservationId)` — qualquer um pode acionar; exige todos os trechos + passageiro. As transferências
+   a todos os motoristas ocorrem **na mesma transação EVM: ou todos recebem ou ninguém** (sem pagamento parcial).
+5. `cancelReservation(reservationId)` — só o passageiro. A rede aplica a política (≥24 h: 100 %; 2–24 h: 50 %; <2 h: 0 %,
+   configurável pelo multisig) e distribui a retenção entre os motoristas proporcionalmente.
+6. `cancelarPorTrechoCancelado(reservationId)` — **qualquer pessoa** aciona; se o motorista cancelou um trecho no
+   registro, o passageiro recebe 100 % de volta. Quem decide é a rede, não o servidor de uma empresa.
 
-Na raiz do projeto:
+### 2.3 Reputação (`VaiJuntoReputation`)
+
+| Registro | Como entra | Quem pode |
+|---|---|---|
+| `AVALIACAO` (1–5) | `recordReview` | participante do itinerário **já pago**; passageiro↔motorista, sem duplicidade, não avalia a si mesmo |
+| `AUSENCIA_EMBARQUE` | `recordIncident` | participante; só **depois do horário de partida** |
+| `DENUNCIA` | `recordIncident` | participante do itinerário |
+| `CANCELAMENTO_TARDIO` | `registrarCancelamentoTardio` | **derivado do escrow** (cancelou dentro da janela de reembolso integral). Qualquer um aciona; o autor gravado é o próprio escrow ("regra aplicada pela rede"); vale também para o **motorista** que cancela tarde |
+
+* O registro fica na carteira do usuário. `getSummary` mantém contadores recalculáveis a partir dos registros brutos
+  (`scripts/auditar.js verificar` confere). Comentários/evidências ficam fora da cadeia: só o **hash** é gravado.
+* Nenhuma empresa apaga/edita/oculta: não há função para isso. Se um servidor omitir uma nota na tela, qualquer outro
+  servidor ou o auditor mostra a verdadeira.
+* **Limite conhecido:** o histórico segue a *carteira*. Um motorista que cria outra carteira começa sem histórico (o
+  "tempo de existência" `primeiroRegistroEm` aparece na consulta para o passageiro desconfiar de contas novas). Impedir
+  isso por completo exigiria identidade verificada (KYC), que está fora do escopo.
+
+## 3. Fluxos e quem assina
+
+| Passo | Cliente | Servidor da empresa | Ledger |
+|---|---|---|---|
+| Cadastrar trecho | `cadastrar_trecho` → recebe os dados → **assina** `registrarTrecho` → `confirmar_trecho_chain` | cria o trecho *pendente* (invisível), repassa a tx, confere o que foi gravado e só então ativa | `TRECHO_CADASTRADO` |
+| Reservar | **assina** `approve` e `reserveItinerary` → `confirmar_itinerario` | 2PC dos assentos; só envia a tx depois do COMMIT; confere se os trechos on-chain = trechos do 2PC | `ITINERARIO_RESERVADO` |
+| Cancelar reserva | **assina** `cancelReservation` | repassa; só então libera os assentos locais | `ITINERARIO_CANCELADO` (+ tardio) |
+| Cancelar trecho | **assina** `cancelarTrecho` | repassa; dispara `cancelarPorTrechoCancelado` | `TRECHO_CANCELADO` + reembolso |
+| Concluir | motorista **assina** `markSegmentCompleted`; passageiro **assina** `confirmPassengerCompletion` | repassa e tenta `releasePayment` | `TRECHO_CONCLUIDO`, `ITINERARIO_CONCLUIDO` |
+| Avaliar/denunciar | **assina** `recordReview/recordIncident` | repassa | `ReputationRecorded` |
+
+Ações TCP novas no servidor: `bc_parametros` (chainId, contratos, nonce), `bc_enviar` (repasse de tx assinada),
+`bc_consultar` (`saldo`, `trecho`, `itinerario`, `trechos_motorista`, `itinerarios_passageiro`, `reputacao`, `usuario`),
+`confirmar_trecho_chain`. Com a blockchain ligada, `cadastrar_rota` (várias pernas de uma vez) é recusado: cada trecho
+precisa da assinatura do motorista; cadastre um por vez.
+
+## 4. Por que é seguro (pontos para a arguição)
+
+1. **Imutabilidade / adulteração.** QBFT é de finalidade imediata: um bloco precisa de ⅔+1 validadores. Um nó que
+   alterar seu próprio histórico gera hashes diferentes e é ignorado pelos demais; a rede continua com o subconjunto
+   honesto (tolera f falhas com 3f+1 validadores).
+2. **Gasto duplo.** O saldo é debitado no mesmo bloco da reserva; a EVM serializa as transações e o nonce de cada
+   conta impede repetição de uma assinatura.
+3. **Atribuição.** Toda operação é assinada com secp256k1 (EIP-1559, `chainId` na assinatura ⇒ sem replay entre
+   redes). O contrato usa `msg.sender`: ninguém gasta crédito alheio, reserva por outro nem avalia sem ter viajado.
+4. **Atomicidade do pagamento.** Um único `releasePayment` paga todos os motoristas ou reverte tudo.
+5. **Regras fora do alcance das empresas.** Política de cancelamento, reembolso por trecho cancelado e cancelamento
+   tardio são código do contrato; as empresas só repassam transações.
+6. **Sem ponto central.** Nenhum banco compartilhado: o estado está no ledger replicado; empresas apenas coordenam
+   assentos. Qualquer participante audita com `scripts/auditar.js` falando direto com **seu** nó.
+7. **Limites honestos:** o contrato prova *quem* registrou uma denúncia/ausência e *quando*, não que ela é verdadeira;
+   a identidade é a carteira (ver limite na seção 2.3); chaves perdidas não são recuperáveis.
+
+## 5. Implantação (Besu)
+
+Gás é gratuito na rede do consórcio (`zeroBaseFee`, `min-gas-price=0`); os clientes assinam com taxa 0.
 
 ```bash
 npm install
-cp .env.besu.example .env
-```
-
-Edite `.env` e informe:
-
-- `BESU_RPC_URL`: endpoint RPC do nó `rpcnode`;
-- `BESU_CHAIN_ID`: valor hexadecimal convertido para decimal (opcional; não copie o texto hexadecimal sem converter);
-- `DEPLOYER_PRIVATE_KEY`: chave de uma conta de desenvolvimento com saldo de gas;
-- `CONSORTIUM_SIGNERS`: três endereços públicos de carteiras de governança, separados por vírgula;
-- `CONSORTIUM_THRESHOLD=2`.
-
-Implante os contratos:
-
-```bash
+cp .env.besu.example .env           # BESU_RPC_URL, DEPLOYER_PRIVATE_KEY, CONSORTIUM_SIGNERS (3 carteiras), ...
 npm run compile
-npm run deploy:besu
+npm run deploy:besu                 # implanta Multisig, Token, Registro, Escrow, Reputação e vincula Escrow→Registro
 ```
 
-O script grava os endereços dos contratos em `deployments/<chainId>.json`. Não versione `.env` nem chaves privadas. Use somente contas descartáveis da rede privada de desenvolvimento.
-
-### Observação sobre as contas do Quickstart
-
-O nó RPC Besu não oferece `eth_sendTransaction` como mecanismo de gestão de carteiras. A aplicação deve assinar a transação fora do Besu e enviar o hexadecimal assinado por `eth_sendRawTransaction`. Para desenvolvimento, pode-se usar uma carteira externa ou uma ferramenta de assinatura compatível com Ethereum. Não exponha a chave privada de implantação no servidor RPC. O endpoint `localhost:8545` funciona quando o cliente está no mesmo host; dentro de outro contêiner, use uma rede Docker compartilhada (`http://rpcnode:8545`) ou o endereço de host apropriado. Não publique o JSON-RPC aberto na internet: use firewall e autenticação para redes entre computadores.
-
-## 5. Cliente C — JSON-RPC
-
-O módulo `src/Blockchain/besu_client.h/.c` implementa:
-
-- `besu_rpc`: método JSON-RPC genérico;
-- `besu_obter_chain_id` e `besu_obter_numero_bloco`;
-- `besu_eth_call`: consulta leitura de contrato;
-- `besu_enviar_transacao_assinada`: envio de transação já assinada;
-- `besu_obter_recibo`: consulta o receipt da transação.
-
-Dependências: `libcurl` e `cJSON` já presente no repositório. Compile o módulo isoladamente:
+O script imprime (e grava em `deployments/<chainId>.json`) os endereços. Exporte para **cada empresa**:
 
 ```bash
-gcc -Wall -Wextra -std=c11 -I cJSON -I src/Blockchain \
-  $(pkg-config --cflags libcurl) \
-  -c src/Blockchain/besu_client.c -o bin/besu_client.o
+export VAIJUNTO_BESU_ENABLED=1
+export BESU_RPC_URL=http://<no-besu-local>:8545
+export BESU_CHAIN_ID=<decimal>
+export VAIJUNTO_TOKEN_ADDRESS=0x...     BESU_ESCROW_ADDRESS=0x...
+export VAIJUNTO_REGISTRO_ADDRESS=0x...  VAIJUNTO_REPUTACAO_ADDRESS=0x...
+export TZ_OFFSET_HORAS=-3               # fuso usado para converter data/hora do trecho em timestamp
+export VJ_DEBUG=1                       # (opcional) explica por que uma chamada sem permissão foi adiada
+make cluster-up                         # ou make run-empresaN em cada computador
 ```
 
-O módulo não guarda chaves, não assina transações e não usa `eth_sendTransaction`. A serialização ABI e a assinatura secp256k1/EIP-1559 precisam ocorrer antes de chamar `besu_enviar_transacao_assinada`. O cliente atual não envia cabeçalho JWT; portanto, ele deve ficar restrito à rede local de desenvolvimento até acrescentarmos autenticação no transporte.
+Cada empresa usa a **conta própria** apenas para chamadas sem permissão (`releasePayment`,
+`cancelarPorTrechoCancelado`, `registrarCancelamentoTardio`), que podem ser feitas por qualquer um. Opcional:
+`EMPRESA_PRIVATE_KEY=0x...` (senão uma chave efêmera é gerada).
 
-## 6. Integração com o 2PC existente
+**Emitir VJT para um passageiro** (governança 2-de-3):
+`node scripts/mint_dev_tokens.js` (veja o cabeçalho do script) ou `contracts-test/deploy_dev.js` com `MINT_TO`.
 
-O ZIP recebido contém a versão anterior (Problema 2): ela ainda não tem campos `walletAddress` para passageiros/motoristas, nem valores monetários em unidades inteiras, nem uma confirmação de conclusão do passageiro/motorista associada à transação de reserva. Portanto, a camada on-chain está implementada separadamente nesta etapa, sem inserir uma chamada prematura dentro de `consorcioConfirmarItinerario`.
+**Cenário da arguição (o tutor derruba nós / adultera histórico):** pare 1 dos 4 validadores do Quickstart
+(`docker stop <no>`): a rede continua produzindo blocos (3 de 4 ≥ ⅔+1). Reinicie-o: ele sincroniza e descarta
+qualquer cadeia divergente. Mostre `node scripts/auditar.js verificar` em dois nós diferentes com o mesmo resultado.
 
-O ponto correto da integração é depois que todos os participantes votarem SIM no PREPARE e antes de o coordenador persistir COMMIT:
+## 6. Cliente C (menus)
 
-1. obter a carteira do passageiro, as carteiras dos motoristas e o valor de cada trecho;
-2. verificar se o passageiro aprovou o gasto do token para o escrow;
-3. criar o escrow on-chain e aguardar o receipt de sucesso;
-4. só então persistir COMMIT no coordenador e propagar para as empresas;
-5. se o escrow falhar, persistir ABORT e liberar os assentos PREPARED;
-6. concluir o itinerário com confirmações, liberando todo o pagamento numa única chamada ao contrato.
+* **Motorista:** `1` cadastrar trecho (assina), `2` cancelar trecho (assina), `6` concluir viagem do trecho (assina),
+  `7` Ledger (saldo, reputação, auditoria, avaliar).
+* **Passageiro:** `1` buscar (mostra nota do motorista lida do ledger e id on-chain), `2` cancelar reserva (assina),
+  `5` concluir viagem/confirmar (assina), `6` Ledger.
+* A carteira é desbloqueada no login (keystore criptografado); sem ela o cliente não consegue assinar.
 
-A comunicação entre o ledger e o 2PC não é uma transação distribuída atômica única. A integração final deve usar o ID da transação como chave idempotente, armazenar a hash da transação Besu no log durável do coordenador e recuperar operações pendentes após reinicialização. Não tratar timeout HTTP como prova de falha on-chain: consultar o receipt/estado antes de repetir ou compensar.
+## 7. Testes
 
-### Ajustes necessários no modelo C antes da integração completa
+| Comando | O que prova |
+|---|---|
+| `npm run compile && npm run test:contratos` (com `RPC_URL` de um `npx hardhat node`) | 20 cenários dos contratos: emissão 2-de-3, cadastro/cancelamento de trecho, sem assento vendido 2x, sem gasto duplo, pagamento atômico, políticas de cancelamento, reembolso por trecho cancelado, reputação e abusos |
+| `npm run test:abi` | o codificador ABI em C gera exatamente os mesmos bytes que o `ethers` |
+| `npm run test:e2e` (node novo, `RPC_URL`, `VJ_ARTIFACTS_DIR` se não usar Hardhat compile) | 19 cenários ponta a ponta: 3 empresas C + contratos + usuários assinando; inclui fraudes (cancelar sem assinatura, assinatura de terceiro, avaliação falsa, trecho sem registro) |
+| `node scripts/auditar.js verificar` | auditoria independente: ordem dos eventos e contadores recalculados dos registros |
 
-- Adicionar um `walletAddress` Ethereum ao cadastro de passageiros e motoristas.
-- Vincular endereço a identidade autenticada sem guardar chave privada do usuário no servidor da empresa.
-- Substituir `float preco` por um inteiro de unidade mínima do token ou representação decimal exata; nunca converter valores monetários de `float` diretamente para uint256.
-- Definir a política formal de cancelamento com as empresas.
-- Criar ações para cada motorista confirmar seu trecho concluído e para o passageiro confirmar a conclusão total.
-- Persistir `reservationId`, chain ID, endereço do contrato, hash da transação, receipt/status e estado de reconciliação junto ao registro 2PC.
+O `test:e2e` avança o relógio da rede (`evm_increaseTime`) para simular a viagem: use um node **novo** a cada execução.
+No Besu real, aguarde as datas reais (ou cadastre trechos com partida próxima e política curta).
 
-## 7. Política de cancelamento demonstrativa
+## 8. Referências
 
-Os valores do `.env.besu.example` são apenas um ponto de partida didático:
-
-- pelo menos 24 horas antes: reembolso de 100%;
-- entre 2 e 24 horas: reembolso de 50%;
-- menos de 2 horas: reembolso de 0%;
-- o valor retido é distribuído proporcionalmente entre os motoristas.
-
-A política pode ser alterada somente por uma transação aprovada pelo multisig. Não apresente esses percentuais como regras finais do VAIJUNTO sem aprovação do grupo.
-
-
-## 8. Documentação de referência
-
-- [Besu Developer Quickstart](https://docs.besu-eth.org/private-networks/tutorials/quickstart): rede de desenvolvimento QBFT com quatro validadores e nó RPC.
-- [Besu JSON-RPC](https://docs.besu-eth.org/public-networks/how-to/use-besu-api): métodos JSON-RPC e observações sobre assinatura de transações.
-- [Besu QBFT](https://docs.besu-eth.org/private-networks/how-to/configure/consensus/qbft): quorum e tolerância a falhas do consenso.
-- [Solidity 0.8.24](https://docs.soliditylang.org/en/v0.8.24/): versão fixada na configuração deste projeto.
+* Besu: <https://besu.hyperledger.org/> — QBFT: <https://besu.hyperledger.org/private-networks/how-to/configure/consensus/qbft>
+* EIP-1559 (transações tipo 2), EIP-20 (token), Solidity 0.8.24.

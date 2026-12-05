@@ -1,0 +1,28 @@
+# UM nó validador Besu (QBFT) por computador do laboratório.
+#
+#   cd besu-rede
+#   ./gerar-rede.sh 192.168.0.11 192.168.0.12 192.168.0.13 192.168.0.14     # 1x, em qualquer máquina; copie a pasta para todas
+#   NO=1 MEU_IP=192.168.0.11 docker compose -f docker-compose.no.yml up -d   # na máquina 1 (NO=2 na máquina 2, ...)
+#
+# Portas: 30303/tcp+udp (P2P entre validadores) e 8545/tcp (JSON-RPC, usado pela empresa e pelo auditor).
+# Derrubar/religar o nó (cenário da arguição):  docker stop besu-no$NO   /   docker start besu-no$NO
+services:
+  besu:
+    image: hyperledger/besu:${BESU_VERSION:-26.2.0}
+    container_name: besu-no${NO:?defina NO=1..4}
+    restart: "no"                       # a queda precisa poder ser provocada pelo tutor
+    entrypoint: ["/opt/besu/bin/besu"]
+    command:
+      - --config-file=/config/config.toml
+      - --p2p-host=${MEU_IP:?defina MEU_IP (IP deste computador na rede do laboratório)}
+    ports:
+      - "30303:30303/tcp"
+      - "30303:30303/udp"
+      - "8545:8545/tcp"
+    volumes:
+      - ./config:/config:ro
+      - ./nos/no${NO}:/opt/besu/keys:ro
+      - besu-data:/opt/besu/data
+volumes:
+  besu-data:
+    name: besu-data-no${NO}

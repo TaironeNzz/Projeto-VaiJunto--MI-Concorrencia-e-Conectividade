@@ -54,13 +54,18 @@ GRAFO_SRC = $(GRAFO_DIR)/grafomapa.c
 MAPA      = $(GRAFO_DIR)/mapa.txt
 
 # Servidor = servidor + consorcio (2PC, API REST) + relogio de Lamport + grafo do mapa + cJSON
-SERVIDOR_SRC  = $(CONS_DIR)/servidor.c $(CONS_DIR)/consorcio.c $(CONS_DIR)/lamport.c
-CLIENTE_SRC   = $(SRC_DIR)/cliente.c
-MOTORISTA_SRC = $(SRC_DIR)/motorista.c
+SERVIDOR_SRC  = $(CONS_DIR)/servidor.c $(CONS_DIR)/consorcio.c $(CONS_DIR)/lamport.c \
+                $(BLOCKCHAIN_DIR)/besu_client.c \
+                $(BLOCKCHAIN_DIR)/carteira.c \
+                $(BLOCKCHAIN_DIR)/transacao.c \
+                $(BLOCKCHAIN_DIR)/vjabi.c \
+                $(BLOCKCHAIN_DIR)/vjchain.c
+CLIENTE_SRC   = $(SRC_DIR)/cliente.c $(BLOCKCHAIN_DIR)/carteira.c $(BLOCKCHAIN_DIR)/vjabi.c $(BLOCKCHAIN_DIR)/vjcliente.c $(BLOCKCHAIN_DIR)/transacao.c
+MOTORISTA_SRC = $(SRC_DIR)/motorista.c $(BLOCKCHAIN_DIR)/carteira.c $(BLOCKCHAIN_DIR)/vjabi.c $(BLOCKCHAIN_DIR)/vjcliente.c $(BLOCKCHAIN_DIR)/transacao.c
 INTERFACE_SRC = $(SRC_DIR)/interface.c
 
 # Cabecalhos: qualquer mudanca neles recompila (nao entram na linha do gcc)
-HEADERS = $(wildcard $(SRC_DIR)/*.h) $(wildcard $(CONS_DIR)/*.h) $(wildcard $(CJSON_DIR)/*.h) $(wildcard $(GRAFO_DIR)/*.h)
+HEADERS = $(wildcard $(SRC_DIR)/*.h) $(wildcard $(CONS_DIR)/*.h) $(wildcard $(CJSON_DIR)/*.h) $(wildcard $(GRAFO_DIR)/*.h) $(wildcard $(BLOCKCHAIN_DIR)/*.h)
 
 # So compila a interface grafica se o GTK3 estiver instalado e o fonte existir
 TEM_GTK := $(shell pkg-config --exists gtk+-3.0 2>/dev/null && echo sim)
@@ -83,7 +88,8 @@ THREADS    ?= 24
 PY         ?= python3
 SIM_EMPRESAS = 1=127.0.0.1:17001:18001,2=127.0.0.1:17002:18002,3=127.0.0.1:17003:18003
 
-.PHONY: all deps dependencias dirs clean distclean help docker-build docker-up docker-down docker-kill docker-start blockchain-client \
+.PHONY: servidor-besu
+.PHONY: all deps dependencias dirs clean distclean help docker-build docker-up docker-down docker-kill docker-start blockchain-client blockchain-crypto blockchain teste-blockchain-crypto teste-carteira-keystore \
         run-servidor run-cliente run-motorista run-interface run-empresa1 run-empresa2 run-empresa3 \
         cluster-up cluster-down cluster-status cluster-logs cluster-kill cluster-start \
         simulador teste teste-docker relatorio
@@ -97,22 +103,47 @@ $(BIN_DIR):
 	mkdir -p $(BIN_DIR)
 
 $(BIN_DIR)/servidor: $(SERVIDOR_SRC) $(GRAFO_SRC) $(CJSON_SRC) $(HEADERS) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c,$^) -o $@ -lmicrohttpd -pthread -lm
+	$(CC) $(CFLAGS) $(INCLUDES) $$(pkg-config --cflags libcurl openssl) $(filter %.c,$^) -o $@ \
+		-lmicrohttpd -pthread -lm $$(pkg-config --libs libcurl openssl)
+
+# Compila e vincula o servidor principal com a integração Besu/escrow.
+servidor-besu: $(BIN_DIR)/servidor
 
 $(BIN_DIR)/cliente: $(CLIENTE_SRC) $(CJSON_SRC) $(HEADERS) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c,$^) -o $@ -lm
+	$(CC) $(CFLAGS) $(INCLUDES) $$(pkg-config --cflags openssl) $(filter %.c,$^) -o $@ -lm $$(pkg-config --libs openssl)
 
 $(BIN_DIR)/motorista: $(MOTORISTA_SRC) $(CJSON_SRC) $(HEADERS) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c,$^) -o $@ -lm
+	$(CC) $(CFLAGS) $(INCLUDES) $$(pkg-config --cflags openssl) $(filter %.c,$^) -o $@ -lm $$(pkg-config --libs openssl)
 
 $(BIN_DIR)/interface: $(INTERFACE_SRC) $(CJSON_SRC) $(HEADERS) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c,$^) -o $@ $$(pkg-config --cflags --libs gtk+-3.0) -lm
 
 
-# Compila o cliente JSON-RPC Besu como objeto independente. O servidor principal só
-# deve ser ligado a este módulo quando os endereços/carteiras Ethereum forem integrados.
+# Cliente JSON-RPC HTTP do Besu (não assina transações; recebe bytes raw já assinados).
 blockchain-client: | $(BIN_DIR)
 	$(CC) $(CFLAGS) -std=c11 $(INCLUDES) $$(pkg-config --cflags libcurl) -c $(BLOCKCHAIN_DIR)/besu_client.c -o $(BIN_DIR)/besu_client.o
+
+# Carteiras Ethereum e mensagens VAIJUNTO compatíveis com secp256k1/Keccak/EIP-712.
+blockchain-crypto: | $(BIN_DIR)
+	$(CC) $(CFLAGS) -std=c11 $(INCLUDES) $$(pkg-config --cflags openssl) -c $(BLOCKCHAIN_DIR)/carteira.c -o $(BIN_DIR)/carteira.o
+	$(CC) $(CFLAGS) -std=c11 $(INCLUDES) $$(pkg-config --cflags openssl) -c $(BLOCKCHAIN_DIR)/transacao.c -o $(BIN_DIR)/transacao.o
+
+# Compila os módulos JSON-RPC e criptográfico, sem ainda vinculá-los ao servidor C.
+blockchain: blockchain-client blockchain-crypto
+
+# Teste independente da camada criptográfica Ethereum.
+teste-blockchain-crypto: | $(BIN_DIR)
+	$(CC) $(CFLAGS) -std=c11 $(INCLUDES) $$(pkg-config --cflags openssl) \
+		testes/teste_blockchain_crypto.c $(BLOCKCHAIN_DIR)/carteira.c $(BLOCKCHAIN_DIR)/transacao.c \
+		-o $(BIN_DIR)/teste_blockchain_crypto $$(pkg-config --libs openssl)
+	./$(BIN_DIR)/teste_blockchain_crypto
+
+# Teste do keystore local criptografado das carteiras dos usuários.
+teste-carteira-keystore: | $(BIN_DIR)
+	$(CC) $(CFLAGS) -std=c11 $(INCLUDES) $$(pkg-config --cflags openssl) \
+		testes/teste_carteira_keystore.c $(BLOCKCHAIN_DIR)/carteira.c \
+		-o $(BIN_DIR)/teste_carteira_keystore $$(pkg-config --libs openssl)
+	./$(BIN_DIR)/teste_carteira_keystore
 
 # Instala as dependencias conforme o gerenciador de pacotes da distribuicao
 dependencias: deps
@@ -121,15 +152,15 @@ deps:
 	@if command -v apt-get >/dev/null 2>&1; then \
 		echo ">> Debian/Ubuntu"; \
 		sudo apt-get update && \
-		sudo apt-get install -y build-essential pkg-config libmicrohttpd-dev libcurl4-openssl-dev libgtk-3-dev python3 curl texlive-latex-extra texlive-pictures texlive-fonts-recommended; \
+		sudo apt-get install -y build-essential pkg-config libmicrohttpd-dev libcurl4-openssl-dev libssl-dev libgtk-3-dev python3 curl texlive-latex-extra texlive-pictures texlive-fonts-recommended; \
 	elif command -v dnf >/dev/null 2>&1; then \
 		echo ">> Fedora/RHEL"; \
-		sudo dnf install -y gcc make pkgconf-pkg-config libmicrohttpd-devel libcurl-devel gtk3-devel python3 curl texlive-scheme-medium; \
+		sudo dnf install -y gcc make pkgconf-pkg-config libmicrohttpd-devel libcurl-devel openssl-devel gtk3-devel python3 curl texlive-scheme-medium; \
 	elif command -v pacman >/dev/null 2>&1; then \
 		echo ">> Arch"; \
-		sudo pacman -S --needed --noconfirm base-devel pkgconf libmicrohttpd curl gtk3 python texlive-most; \
+		sudo pacman -S --needed --noconfirm base-devel pkgconf libmicrohttpd curl openssl gtk3 python texlive-most; \
 	else \
-		echo "Gerenciador de pacotes nao suportado. Instale manualmente: gcc, make, pkg-config, libmicrohttpd (dev), libcurl (dev), GTK3 (dev), python3, curl e TeX Live."; \
+		echo "Gerenciador de pacotes nao suportado. Instale manualmente: gcc, make, pkg-config, libmicrohttpd (dev), libcurl (dev), OpenSSL (dev), GTK3 (dev), python3, curl e TeX Live."; \
 		exit 1; \
 	fi
 	@echo ">> Dependencias instaladas. (Docker e opcional: https://docs.docker.com/engine/install/)"
@@ -246,9 +277,13 @@ distclean: clean
 help:
 	@echo "Compilar:   make deps | make | make clean | make distclean"
 	@echo "Local:      make run-servidor | run-cliente | run-motorista | run-interface"
-	@echo "Blockchain: make blockchain-client (cliente JSON-RPC Besu; requer libcurl-dev)"
+	@echo "Blockchain: make blockchain (modulos) | make servidor-besu (servidor 2PC + Besu) | make teste-blockchain-crypto"
 	@echo "Cluster:    make cluster-up | cluster-status | cluster-logs | cluster-down | cluster-kill EMPRESA=2 | cluster-start EMPRESA=2"
 	@echo "            make run-empresa1 | run-empresa2 | run-empresa3   (um terminal por empresa)"
 	@echo "Docker:     make docker-build | docker-up | docker-down | docker-kill EMPRESA=2 | docker-start EMPRESA=2"
 	@echo "Testes:     make simulador [DURACAO=30 THREADS=24] | make teste | make teste-docker"
 	@echo "Relatorio:  make relatorio"
+# teste de compatibilidade do codificador ABI em C (compara com o ethers): npm run test:abi
+$(BIN_DIR)/teste_vjabi: testes/teste_vjabi.c $(BLOCKCHAIN_DIR)/vjabi.c $(BLOCKCHAIN_DIR)/carteira.c
+	@mkdir -p $(BIN_DIR)
+	$(CC) $(CFLAGS) -I$(BLOCKCHAIN_DIR) -I$(CJSON_DIR) $^ -o $@ -lcrypto

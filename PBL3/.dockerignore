@@ -4,3 +4,10 @@ docs
 relatorio
 *.md
 .git
+
+# Dados privados locais: keystores e carteiras de demonstração
+carteiras/
+.dev-*.json
+.env
+# Credenciais privadas dos nós Besu/Paladin
+besu-test-network/config/nodes/

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,10 @@
 #include "servidor.h"
 #include "consorcio.h"
 #include "lamport.h"
+#include "carteira.h"
+#include "vjchain.h"
+#include "vjabi.h"
+#include <strings.h>
 #define PORT_PADRAO 65432
 
 //grafo do mapa para verificação de caminhos
@@ -433,8 +438,11 @@ void cadastrarCliente(cJSON *jsonLogin, int socketCliente, FILE *arquivoLogin){
     char *emailBuscado = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "email"));
     char *nome = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "nome"));
     char *senha = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "senha"));
+    char *enderecoEthereum = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "enderecoEthereum"));
 
-    if (emailBuscado == NULL || nome == NULL || senha == NULL) {
+    if (emailBuscado == NULL || nome == NULL || senha == NULL ||
+        (enderecoEthereum != NULL && *enderecoEthereum != '\0' &&
+         !carteira_endereco_validar(enderecoEthereum))) {
         send(socketCliente, "DADOS_INVALIDOS", 15, 0);
         return;
     }
@@ -446,9 +454,18 @@ void cadastrarCliente(cJSON *jsonLogin, int socketCliente, FILE *arquivoLogin){
         cJSON *dadosJson = cJSON_Parse(dadosLogin);
         if(dadosJson != NULL) {
             char *email = cJSON_GetStringValue(cJSON_GetObjectItem(dadosJson, "email"));
-            if (strcmp(email, emailBuscado) == 0) {
+            char *enderecoExistente = cJSON_GetStringValue(cJSON_GetObjectItem(dadosJson, "enderecoEthereum"));
+            if (email != NULL && strcmp(email, emailBuscado) == 0) {
                 send(socketCliente, "EMAIL_JA_CADASTRADO", 19, 0);
                 emailEncontrado = 1;
+                cJSON_Delete(dadosJson);
+                break;
+            }
+            if (enderecoEthereum != NULL && enderecoExistente != NULL &&
+                strcasecmp(enderecoEthereum, enderecoExistente) == 0) {
+                send(socketCliente, "CARTEIRA_JA_VINCULADA", 21, 0);
+                emailEncontrado = 1;
+                cJSON_Delete(dadosJson);
                 break;
             }
         }
@@ -473,8 +490,11 @@ void cadastrarMotorista(cJSON *jsonLogin, int socketMotorista, FILE *arquivo){
     char *emailBuscado = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "email"));
     char *nome = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "nome"));
     char *senha = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "senha"));
+    char *enderecoEthereum = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "enderecoEthereum"));
 
-    if (emailBuscado == NULL || nome == NULL || senha == NULL) {
+    if (emailBuscado == NULL || nome == NULL || senha == NULL ||
+        (enderecoEthereum != NULL && *enderecoEthereum != '\0' &&
+         !carteira_endereco_validar(enderecoEthereum))) {
         send(socketMotorista, "DADOS_INVALIDOS", 15, 0);
         return;
     }
@@ -486,11 +506,20 @@ void cadastrarMotorista(cJSON *jsonLogin, int socketMotorista, FILE *arquivo){
         cJSON *dadosJson = cJSON_Parse(dadosLogin);
         if(dadosJson != NULL) {
             char *email = cJSON_GetStringValue(cJSON_GetObjectItem(dadosJson, "email"));
-            if (strcmp(email, emailBuscado) == 0) {
+            char *enderecoExistente = cJSON_GetStringValue(cJSON_GetObjectItem(dadosJson, "enderecoEthereum"));
+            if (email != NULL && strcmp(email, emailBuscado) == 0) {
                 send(socketMotorista, "EMAIL_JA_CADASTRADO", 19, 0);
                 emailEncontrado = 1;
+                cJSON_Delete(dadosJson);
                 break;
-                }
+            }
+            if (enderecoEthereum != NULL && enderecoExistente != NULL &&
+                strcasecmp(enderecoEthereum, enderecoExistente) == 0) {
+                send(socketMotorista, "CARTEIRA_JA_VINCULADA", 21, 0);
+                emailEncontrado = 1;
+                cJSON_Delete(dadosJson);
+                break;
+            }
             }
         cJSON_Delete(dadosJson);
         }
@@ -503,6 +532,53 @@ void cadastrarMotorista(cJSON *jsonLogin, int socketMotorista, FILE *arquivo){
             free(saida);
         }
     pthread_mutex_unlock(&loginMotoristaMutex);
+}
+
+static int enviarTudo(int socket, const char *dados, size_t tamanho);
+static const char *rawDe(cJSON *req);
+static int repassarRaw(const char *raw, cJSON **resp);
+
+/* envia um objeto JSON inteiro (loop de send) */
+static void enviarJsonSocket(int socket, cJSON *obj) {
+    char *txt = cJSON_PrintUnformatted(obj);
+    if (txt) { enviarTudo(socket, txt, strlen(txt)); free(txt); }
+}
+
+/* carteira Ethereum cadastrada pelo motorista (vinda do cadastro; a chave privada nunca chega ao servidor) */
+static int walletDoMotorista(const char *email, char *saida) {
+    int achou = 0;
+    if (!email) return 0;
+    pthread_mutex_lock(&loginMotoristaMutex);
+    FILE *f = fopen("dados/loginMotorista.json", "r");
+    if (f) {
+        char linha[4096];
+        while (!achou && fgets(linha, sizeof(linha), f)) {
+            cJSON *j = cJSON_Parse(linha);
+            if (!j) continue;
+            const char *e = cJSON_GetStringValue(cJSON_GetObjectItem(j, "email"));
+            const char *w = cJSON_GetStringValue(cJSON_GetObjectItem(j, "enderecoEthereum"));
+            if (e && w && strcmp(e, email) == 0 && carteira_endereco_validar(w)) { snprintf(saida, 43, "%s", w); achou = 1; }
+            cJSON_Delete(j);
+        }
+        fclose(f);
+    }
+    pthread_mutex_unlock(&loginMotoristaMutex);
+    return achou;
+}
+
+/* "dd/mm/aaaa" + "HH:MM" no fuso do consórcio (TZ_OFFSET_HORAS, padrão -3: Bahia) -> Unix timestamp UTC */
+static int calcularPartidaEpoch(const char *data, const char *hora, unsigned long long *epoch) {
+    int d, m, a, h, mi;
+    if (!data || !hora || sscanf(data, "%d/%d/%d", &d, &m, &a) != 3 || sscanf(hora, "%d:%d", &h, &mi) != 2) return 0;
+    if (a < 2000 || m < 1 || m > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59) return 0;
+    struct tm tmv; memset(&tmv, 0, sizeof(tmv));
+    tmv.tm_year = a - 1900; tmv.tm_mon = m - 1; tmv.tm_mday = d; tmv.tm_hour = h; tmv.tm_min = mi;
+    time_t t = timegm(&tmv);
+    const char *tz = getenv("TZ_OFFSET_HORAS");
+    int off = (tz && *tz) ? atoi(tz) : -3;
+    if (t < 0) return 0;
+    *epoch = (unsigned long long)t - (long long)off * 3600LL;
+    return 1;
 }
 
 int cadastrarTrecho(cJSON *jsonLogin, int socketMotorista){
@@ -528,6 +604,20 @@ int cadastrarTrecho(cJSON *jsonLogin, int socketMotorista){
         return 0;
     }
 
+    char walletMotorista[43] = {0};
+    unsigned long long partidaEpoch = 0;
+    if (vjchain_habilitado()) {
+        if (!walletDoMotorista(emailMotorista, walletMotorista)) {
+            send(socketMotorista, "CARTEIRA_NAO_VINCULADA", 22, 0);
+            return 0;
+        }
+        if (capacidade < 1 || capacidade > 60 || !(preco > 0.0f) || !calcularPartidaEpoch(data, hora, &partidaEpoch) ||
+            partidaEpoch <= (unsigned long long)time(NULL) + 30) {
+            send(socketMotorista, "FALHA_CADASTRO_TRECHO", 21, 0);
+            return 0;
+        }
+    }
+
     //verifica se tem caminho pelo grafo do mapa
     if (existeCaminhoBFSPorNome(mapa, origem, destino)) {
 
@@ -547,6 +637,13 @@ int cadastrarTrecho(cJSON *jsonLogin, int socketMotorista){
         cJSON_AddNumberToObject(trecho, "preco", preco);
         cJSON_AddItemToObject(trecho, "clientes", arrayClientes != NULL ? cJSON_Duplicate(arrayClientes, 1) : cJSON_CreateArray());
         cJSON_AddItemToObject(trecho, "nomesClientes", arrayNomesClientes != NULL ? cJSON_Duplicate(arrayNomesClientes, 1) : cJSON_CreateArray());
+        if (vjchain_habilitado()) {
+            /* O trecho só passa a existir para o consórcio depois do cadastro ASSINADO no ledger. */
+            cJSON_AddStringToObject(trecho, "statusChain", "PENDENTE");
+            cJSON_AddStringToObject(trecho, "walletMotorista", walletMotorista);
+            char ep[32]; snprintf(ep, sizeof(ep), "%llu", partidaEpoch);
+            cJSON_AddStringToObject(trecho, "partidaEpoch", ep);
+        }
 
         //grava o trecho no arquivo próprio, protegido pelo mutex do trecho
         int gravou = 0;
@@ -567,6 +664,24 @@ int cadastrarTrecho(cJSON *jsonLogin, int socketMotorista){
         ajustarContadorTrechos(1);
 
         log_mensagem(LOG_INFO, "Trecho ID %d cadastrado por %s (%s -> %s)", meuIdTrecho, nomeMotorista, origem, destino);
+        if (vjchain_habilitado()) {
+            /* Devolve ao motorista tudo que ele precisa para ASSINAR o registerTrecho; nada vale sem a assinatura dele. */
+            cJSON *r = cJSON_CreateObject();
+            cJSON_AddStringToObject(r, "status", "TRECHO_AGUARDA_ASSINATURA");
+            cJSON_AddNumberToObject(r, "idTrecho", meuIdTrecho);
+            cJSON_AddNumberToObject(r, "empresaId", consorcioEmpresaId());
+            cJSON_AddStringToObject(r, "origem", origem);
+            cJSON_AddStringToObject(r, "destino", destino);
+            char ep[32], pr[32];
+            snprintf(ep, sizeof(ep), "%llu", partidaEpoch);
+            snprintf(pr, sizeof(pr), "%.2f", preco);
+            cJSON_AddStringToObject(r, "partidaEpoch", ep);
+            cJSON_AddNumberToObject(r, "capacidade", capacidade);
+            cJSON_AddStringToObject(r, "precoVJT", pr);
+            enviarJsonSocket(socketMotorista, r);
+            cJSON_Delete(r);
+            return 1;
+        }
         send(socketMotorista, "TRECHO_CADASTRADO", 17, 0);
         return 1;
     } else {
@@ -610,6 +725,9 @@ void listar_trechos(cJSON *jsonLogin, int socketMotorista){
             cJSON_AddStringToObject(item, "hora", hora);
             cJSON_AddNumberToObject(item, "preco", preco);
             cJSON_AddItemToObject(item, "nomesClientes", cJSON_Duplicate(arrayNomesClientes, 1));
+            const char *tidc = cJSON_GetStringValue(cJSON_GetObjectItem(trechosJson, "trechoIdChain"));
+            if (tidc) cJSON_AddStringToObject(item, "trechoIdChain", tidc);
+            if (cJSON_GetObjectItem(trechosJson, "statusChain")) cJSON_AddStringToObject(item, "statusChain", "PENDENTE");
             cJSON_AddItemToArray(arrayResposta, item);
         }
         cJSON_Delete(trechosJson);
@@ -642,13 +760,14 @@ void loginMotorista(cJSON *jsonLogin, int socketMotorista, FILE *arquivo){
         char *senha = cJSON_GetStringValue(cJSON_GetObjectItem(dadosJson, "senha"));
         if (strcmp(email, emailBuscado) == 0 && strcmp(senha, senhaBuscada) == 0) {
             char *nome = cJSON_GetStringValue(cJSON_GetObjectItem(dadosJson,"nome"));
+            char *enderecoEthereum = cJSON_GetStringValue(cJSON_GetObjectItem(dadosJson,"enderecoEthereum"));
             cJSON *respostaJson = cJSON_CreateObject();
             if (respostaJson != NULL){
-                if (nome != NULL){
-                    cJSON_AddStringToObject(respostaJson,"nome", nome);
-                    }
-                }
-                char *resposta = cJSON_PrintUnformatted(respostaJson);
+                if (nome != NULL) cJSON_AddStringToObject(respostaJson,"nome", nome);
+                cJSON_AddStringToObject(respostaJson,"enderecoEthereum",
+                                        enderecoEthereum != NULL ? enderecoEthereum : "");
+            }
+            char *resposta = cJSON_PrintUnformatted(respostaJson);
                 log_mensagem(LOG_INFO, "Motorista logado - Nome: %s | Email: %s", nome, emailBuscado);
                 send(socketMotorista, resposta, strlen(resposta), 0);
                 emailEncontrado = 1;
@@ -893,6 +1012,36 @@ void cancelarTrechoMotorista(cJSON *jsonLogin, int socketMotorista){
         return;
     }
 
+    if (vjchain_habilitado()) {
+        /* O cancelamento vale primeiro NO LEDGER (assinado pela carteira do motorista). Só depois a empresa desfaz o
+         * que é local; o reembolso integral dos passageiros é executado pela própria rede. */
+        cJSON *tl = lerTrecho(idSelecionado);
+        const char *tidChain = tl ? cJSON_GetStringValue(cJSON_GetObjectItem(tl, "trechoIdChain")) : NULL;
+        const char *donoEmail = tl ? cJSON_GetStringValue(cJSON_GetObjectItem(tl, "emailMotorista")) : NULL;
+        if (!tidChain || !donoEmail || strcmp(donoEmail, emailMotorista) != 0) {
+            cJSON_Delete(tl);
+            send(socketMotorista, "TRECHO_NAO_ENCONTRADO", 21, 0);
+            return;
+        }
+        const char *raw = rawDe(jsonLogin);
+        char tidCopia[67]; snprintf(tidCopia, sizeof(tidCopia), "%s", tidChain);
+        cJSON_Delete(tl);
+        if (!raw) { send(socketMotorista, "ASSINATURA_NECESSARIA", 21, 0); return; }
+        cJSON *rel = NULL;
+        int ok = repassarRaw(raw, &rel);
+        cJSON_Delete(rel);
+        if (!ok) {   /* talvez já esteja cancelado no ledger (repetição do pedido) */
+            cJSON *q = cJSON_CreateObject();
+            cJSON_AddStringToObject(q, "consulta", "trecho");
+            cJSON_AddStringToObject(q, "id", tidCopia);
+            cJSON *c = vjchain_consultar(q);
+            const char *stc = cJSON_GetStringValue(cJSON_GetObjectItem(c, "status"));
+            ok = stc && strcmp(stc, "CANCELADO") == 0;
+            cJSON_Delete(q); cJSON_Delete(c);
+        }
+        if (!ok) { send(socketMotorista, "FALHA_CANCELAMENTO_CHAIN", 24, 0); return; }
+    }
+
     /* Primeiro marca o trecho como cancelando e coleta as transações que o utilizam.
        Isso impede que uma nova confirmação reserve o trecho durante a compensação. */
     char **transacoes = NULL;
@@ -1122,6 +1271,146 @@ void cadastrarRota(cJSON *jsonLogin, int socketMotorista){
 }
 
 //função para tratar todas as ações do motorista
+/* ===================== BLOCKCHAIN: ações TCP comuns a passageiro e motorista =====================
+ * O servidor nunca recebe chaves privadas. Estas ações só (1) informam parâmetros de assinatura,
+ * (2) repassam transações JÁ ASSINADAS pelo usuário e (3) respondem consultas ao ledger público. */
+
+static const char *rawDe(cJSON *req) {
+    cJSON *bc = cJSON_GetObjectItemCaseSensitive(req, "blockchain");
+    const char *raw = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(bc ? bc : req, "rawTransaction"));
+    return raw;
+}
+
+/* retorna 1 se a rede confirmou a transação; preenche *resp (liberar com cJSON_Delete) */
+static int repassarRaw(const char *raw, cJSON **resp) {
+    cJSON *r = vjchain_repassar(raw, 20000);
+    const char *st = r ? cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(r, "status")) : NULL;
+    int ok = st && strcmp(st, "CONFIRMADA") == 0;
+    if (resp) *resp = r; else cJSON_Delete(r);
+    return ok;
+}
+
+static int acaoBlockchain(cJSON *req, int sock, const char *acao) {
+    if (strncmp(acao, "bc_", 3) != 0) return 0;
+    if (!vjchain_habilitado()) { send(sock, "BLOCKCHAIN_DESABILITADA", 23, 0); return 1; }
+    cJSON *resp = NULL;
+    if (strcmp(acao, "bc_parametros") == 0) {
+        resp = vjchain_parametros(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(req, "endereco")));
+    } else if (strcmp(acao, "bc_consultar") == 0) {
+        resp = vjchain_consultar(req);
+    } else if (strcmp(acao, "bc_enviar") == 0) {
+        const char *raw = rawDe(req);
+        const char *rid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(req, "reservationId"));
+        const char *pos = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(req, "pos"));
+        if (!raw) { send(sock, "TRANSACAO_AUSENTE", 17, 0); return 1; }
+        int ok = repassarRaw(raw, &resp);
+        if (ok && rid && pos) {
+            /* Passos que a própria rede já autoriza; qualquer empresa (ou pessoa) poderia executá-los. */
+            if (strcmp(pos, "liberar") == 0)
+                cJSON_AddBoolToObject(resp, "pagamentoLiberado", vjchain_liberar_pagamento_se_pronto(rid));
+            else if (strcmp(pos, "cancelamento") == 0)
+                cJSON_AddBoolToObject(resp, "cancelamentoProcessado", vjchain_processar_cancelamento(rid));
+        }
+        if (ok) log_mensagem(LOG_INFO, "Transacao de usuario repassada ao ledger: %s", cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(resp, "txHash")));
+    } else {
+        send(sock, "ACAO_DESCONHECIDA", 17, 0);
+        return 1;
+    }
+    if (!resp) resp = cJSON_CreateObject();
+    enviarJsonSocket(sock, resp);
+    cJSON_Delete(resp);
+    return 1;
+}
+
+//Segunda etapa do cadastro de trecho (modo blockchain): o motorista devolve o registerTrecho ASSINADO.
+void confirmarTrechoChain(cJSON *jsonLogin, int socketMotorista) {
+    const char *email = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "email"));
+    int id = (int)cJSON_GetNumberValue(cJSON_GetObjectItem(jsonLogin, "idTrecho"));
+    const char *raw = rawDe(jsonLogin);
+    char wallet[43] = {0};
+    if (!vjchain_habilitado()) { send(socketMotorista, "BLOCKCHAIN_DESABILITADA", 23, 0); return; }
+    if (!email || !raw || !walletDoMotorista(email, wallet)) { send(socketMotorista, "DADOS_INVALIDOS", 15, 0); return; }
+
+    pthread_mutex_t *m = obterMutexTrecho(id);
+    if (!m) { send(socketMotorista, "TRECHO_NAO_ENCONTRADO", 21, 0); return; }
+    pthread_mutex_lock(m);
+    cJSON *t = lerTrechoNoLock(id);
+    pthread_mutex_unlock(m);
+    const char *dono = t ? cJSON_GetStringValue(cJSON_GetObjectItem(t, "emailMotorista")) : NULL;
+    if (!t || !dono || strcmp(dono, email) != 0) { cJSON_Delete(t); send(socketMotorista, "TRECHO_NAO_ENCONTRADO", 21, 0); return; }
+    if (cJSON_GetObjectItem(t, "trechoIdChain")) { cJSON_Delete(t); send(socketMotorista, "TRECHO_CADASTRADO", 17, 0); return; }
+
+    unsigned char tid[32]; char tidHex[67];
+    vjabi_trecho_id((uint32_t)consorcioEmpresaId(), (uint32_t)id, wallet, tid);
+    vjabi_bytes_para_hex(tid, 32, tidHex, sizeof(tidHex));
+
+    cJSON *rel = NULL;
+    int ok = repassarRaw(raw, &rel);
+    const char *st = rel ? cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(rel, "status")) : NULL;
+    int definitivo = st && (strcmp(st, "REVERTIDA") == 0 || strcmp(st, "REJEITADA") == 0);
+    cJSON_Delete(rel);
+    if (!ok) {
+        if (definitivo) {   /* a rede recusou: o trecho pendente é descartado */
+            char caminho[128]; snprintf(caminho, sizeof(caminho), "%s/trecho%d.json", DIR_TRECHOS, id);
+            pthread_mutex_lock(m); remove(caminho); pthread_mutex_unlock(m);
+            ajustarContadorTrechos(-1);
+            cJSON_Delete(t);
+            send(socketMotorista, "FALHA_CADASTRO_TRECHO", 21, 0);
+        } else {
+            cJSON_Delete(t);
+            send(socketMotorista, "TRECHO_PENDENTE", 15, 0);
+        }
+        return;
+    }
+
+    /* Confere no ledger se o que foi registrado é exatamente o trecho local. */
+    cJSON *q = cJSON_CreateObject();
+    cJSON_AddStringToObject(q, "consulta", "trecho");
+    cJSON_AddStringToObject(q, "id", tidHex);
+    cJSON *chain = vjchain_consultar(q);
+    cJSON_Delete(q);
+    char precoStr[32], precoWei[100]; unsigned char w32[32];
+    snprintf(precoStr, sizeof(precoStr), "%.2f", cJSON_GetNumberValue(cJSON_GetObjectItem(t, "preco")));
+    vjabi_decimal_para_wei(precoStr, w32);
+    vjabi_wei_para_inteiro_str(w32, precoWei, sizeof(precoWei));
+    const char *cw = cJSON_GetStringValue(cJSON_GetObjectItem(chain, "motorista"));
+    const char *ep = cJSON_GetStringValue(cJSON_GetObjectItem(t, "partidaEpoch"));
+    int confere = chain && cw && strcasecmp(cw, wallet) == 0 &&
+        (int)cJSON_GetNumberValue(cJSON_GetObjectItem(chain, "capacidade")) == (int)cJSON_GetNumberValue(cJSON_GetObjectItem(t, "capacidade")) &&
+        ep && (unsigned long long)cJSON_GetNumberValue(cJSON_GetObjectItem(chain, "partidaEm")) == strtoull(ep, NULL, 10) &&
+        strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(chain, "precoWei")) ? cJSON_GetStringValue(cJSON_GetObjectItem(chain, "precoWei")) : "", precoWei) == 0 &&
+        strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(chain, "origem")) ? cJSON_GetStringValue(cJSON_GetObjectItem(chain, "origem")) : "", cJSON_GetStringValue(cJSON_GetObjectItem(t, "origem"))) == 0 &&
+        strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(chain, "destino")) ? cJSON_GetStringValue(cJSON_GetObjectItem(chain, "destino")) : "", cJSON_GetStringValue(cJSON_GetObjectItem(t, "destino"))) == 0;
+    cJSON_Delete(chain);
+    if (!confere) {
+        log_mensagem(LOG_ERROR, "Trecho %d: registro no ledger diverge do cadastro local; trecho segue invisivel", id);
+        cJSON_Delete(t);
+        send(socketMotorista, "TRECHO_CHAIN_DIVERGENTE", 23, 0);
+        return;
+    }
+
+    /* Ativa o trecho (relê sob o mutex para não perder reservas concorrentes: não há, pois estava invisível). */
+    pthread_mutex_lock(m);
+    cJSON *atual = lerTrechoNoLock(id);
+    int gravou = 0;
+    if (atual) {
+        cJSON_DeleteItemFromObjectCaseSensitive(atual, "statusChain");
+        cJSON_DeleteItemFromObjectCaseSensitive(atual, "trechoIdChain");
+        cJSON_AddStringToObject(atual, "trechoIdChain", tidHex);
+        gravou = gravarTrechoNoLock(id, atual);
+        cJSON_Delete(atual);
+    }
+    pthread_mutex_unlock(m);
+    cJSON_Delete(t);
+    if (!gravou) { send(socketMotorista, "FALHA_CADASTRO_TRECHO", 21, 0); return; }
+    log_mensagem(LOG_INFO, "Trecho %d registrado no ledger (id %s) pela carteira %s", id, tidHex, wallet);
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddStringToObject(r, "status", "TRECHO_CADASTRADO");
+    cJSON_AddStringToObject(r, "trechoIdChain", tidHex);
+    enviarJsonSocket(socketMotorista, r);
+    cJSON_Delete(r);
+}
+
 void tratarMotorista(int socketMotorista, cJSON *jsonLogin, char *acao){
     char dadosLogin[4096] = {0};
     int emailEncontrado = 0;
@@ -1137,7 +1426,9 @@ void tratarMotorista(int socketMotorista, cJSON *jsonLogin, char *acao){
     char *emailBuscado = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "email"));
     char *senhaBuscada = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "senha"));
     
-    if (strcmp(acao, "login") == 0) {
+    if (acao && acaoBlockchain(jsonLogin, socketMotorista, acao)) {
+        /* tratado: ações bc_* (parâmetros, repasse de transação assinada e consultas ao ledger) */
+    } else if (strcmp(acao, "login") == 0) {
         loginMotorista(jsonLogin, socketMotorista, arquivo);
     } else if (strcmp(acao, "cadastro") == 0) {
         cadastrarMotorista(jsonLogin, socketMotorista, arquivo);
@@ -1147,8 +1438,11 @@ void tratarMotorista(int socketMotorista, cJSON *jsonLogin, char *acao){
         listar_trechos(jsonLogin, socketMotorista);
     } else if (strcmp(acao, "cancelar_trecho") == 0) {
         cancelarTrechoMotorista(jsonLogin, socketMotorista);
+    } else if (strcmp(acao, "confirmar_trecho_chain") == 0) {
+        confirmarTrechoChain(jsonLogin, socketMotorista);
     } else if (strcmp(acao, "cadastrar_rota") == 0) {
-        cadastrarRota(jsonLogin, socketMotorista);
+        if (vjchain_habilitado()) send(socketMotorista, "ROTA_REQUER_CADASTRO_ONCHAIN", 28, 0);
+        else cadastrarRota(jsonLogin, socketMotorista);
     } else {
         send(socketMotorista, "ACAO_DESCONHECIDA", 17, 0);
     }
@@ -1178,11 +1472,12 @@ void loginCliente(cJSON *jsonLogin, int socketCliente, FILE *arquivoLogin){
             char *senha = cJSON_GetStringValue(cJSON_GetObjectItem(dadosJson, "senha"));
             if (strcmp(email, emailBuscado) == 0 && strcmp(senha, senhaBuscada) == 0) {
                 char *nome = cJSON_GetStringValue(cJSON_GetObjectItem(dadosJson,"nome"));
+                char *enderecoEthereum = cJSON_GetStringValue(cJSON_GetObjectItem(dadosJson,"enderecoEthereum"));
                 cJSON *respostaJson = cJSON_CreateObject();
                 if (respostaJson != NULL){
-                    if (nome != NULL){
-                        cJSON_AddStringToObject(respostaJson,"nome", nome);
-                    }
+                    if (nome != NULL) cJSON_AddStringToObject(respostaJson,"nome", nome);
+                    cJSON_AddStringToObject(respostaJson,"enderecoEthereum",
+                                            enderecoEthereum != NULL ? enderecoEthereum : "");
                 }
                 char *resposta = cJSON_PrintUnformatted(respostaJson);
                 send(socketCliente, resposta, strlen(resposta), 0);
@@ -1504,6 +1799,10 @@ void confirmar_itinerario(cJSON *jsonLogin, int socketCliente) {
         char resposta[256];
         snprintf(resposta, sizeof(resposta), "{\"status\":\"ITINERARIO_CONFIRMADO\",\"idItinerario\":%d,\"idTransacao\":\"%s\"}", idItin, idTx);
         enviarTudo(socketCliente, resposta, strlen(resposta));
+    } else if (resultado == ITIN_PENDENTE) {
+        char resposta[320];
+        snprintf(resposta, sizeof(resposta), "{\"status\":\"ITINERARIO_PENDENTE\",\"idItinerario\":%d,\"idTransacao\":\"%s\",\"mensagem\":\"Aguardando confirmacao do escrow na blockchain. Consulte o status da transacao.\"}", idItin, idTx);
+        enviarTudo(socketCliente, resposta, strlen(resposta));
     } else if (resultado == ITIN_INVALIDO) {
         send(socketCliente, "ITINERARIO_INVALIDO", 19, 0);
     } else if (resultado == ITIN_NAO_ENCONTRADO) {
@@ -1763,6 +2062,23 @@ void cancelar_carona(cJSON *jsonLogin, int socketCliente){
     char *emailCliente = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "emailCliente"));
     char *nomeCliente = cJSON_GetStringValue(cJSON_GetObjectItem(jsonLogin, "nomeCliente"));
 
+    if (vjchain_habilitado()) {
+        /* As regras de cancelamento (devolução/retenção) são executadas pelo contrato. O passageiro assina o
+         * cancelReservation; este servidor só repassa. Sem a assinatura nada é liberado localmente. */
+        const char *raw = rawDe(jsonLogin);
+        const char *rid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(jsonLogin, "reservationId"));
+        if (!raw || !rid) { send(socketCliente, "ASSINATURA_NECESSARIA", 21, 0); return; }
+        cJSON *rel = NULL;
+        int ok = repassarRaw(raw, &rel);
+        if (!ok && vjchain_status_itinerario(rid) != 3) {
+            cJSON_Delete(rel);
+            send(socketCliente, "FALHA_CANCELAMENTO_CHAIN", 24, 0);
+            return;
+        }
+        cJSON_Delete(rel);
+        vjchain_processar_cancelamento(rid);     /* registra cancelamento tardio na reputação, se for o caso */
+    }
+
     /* O servidor de origem do cliente é o coordenador da reserva. Ele localiza a tx
        pelo e-mail + ID global, então desfaz todos os trechos, inclusive os remotos. */
     int resultadoConsorcio = consorcioCancelarReservaCliente(emailCliente, idSelecionado);
@@ -1825,7 +2141,9 @@ void tratarCliente(int socketCliente, cJSON *jsonLogin, char *acao){
     }
     rewind(arquivo);
 
-    if (strcmp(acao, "login") == 0) {
+    if (acao && acaoBlockchain(jsonLogin, socketCliente, acao)) {
+        /* tratado: ações bc_* */
+    } else if (strcmp(acao, "login") == 0) {
         loginCliente(jsonLogin, socketCliente, arquivo);
     } else if (strcmp(acao, "cadastro") == 0) {
         cadastrarCliente(jsonLogin, socketCliente, arquivo);
