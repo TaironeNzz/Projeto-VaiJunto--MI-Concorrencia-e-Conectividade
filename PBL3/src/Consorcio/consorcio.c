@@ -2649,7 +2649,6 @@ int consorcioIniciar(void) {
  *  GET  /api/v1/transacoes/{tx}?papel=coordenador|participante   (consulta de estado/decisão)
  *  POST /api/v1/transacoes/{tx}/terminacao    (terminação cooperativa entre participantes)
  *  POST /api/v1/transacoes/{tx}/cancelar      (compensação: desfaz até uma reserva já COMMITTED; só o coordenador usa)
- * Todas as mensagens carregam X-Lamport-Clock; especificação completa em docs/API.md.
  */
 #define REST_BODY_MAX 65536
 struct RestReq { char *body; size_t size; };
