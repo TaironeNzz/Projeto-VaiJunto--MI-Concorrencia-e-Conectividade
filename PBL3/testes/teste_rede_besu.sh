@@ -4,8 +4,10 @@
 #   1. os 4 nós concordam em todos os blocos e a rede produz blocos;
 #   2. com 1 nó parado (f=1) a rede continua produzindo blocos; ao religar, o nó volta a concordar;
 #   3. com 2 nós parados (quórum perdido) a rede PARA (segurança acima de disponibilidade) e retoma ao religar;
-#   4. um nó que adultera o próprio histórico não é aceito: os demais seguem em consenso e o nó divergente é
-#      detectado (ou nem sobe); após recuperar-no.sh ele volta a concordar.
+#   4. um nó que REESCREVE o próprio histórico (genesis alterado) é recusado pelos pares: 0 pares, hash do bloco 0
+#      divergente, apontado por verificar-nos.js, enquanto os demais seguem em consenso; após recuperar-no.sh volta a
+#      concordar (o teste é estrito: nó apenas parado NÃO conta como detecção);
+#   5. corrupção de disco: não contamina a rede (informativo).
 # Requisitos: docker, docker compose, node >= 18. Duração: ~5 min.   Uso:  ./testes/teste_rede_besu.sh
 set -uo pipefail
 cd "$(dirname "$0")/../besu-rede"
@@ -38,15 +40,25 @@ node verificar-nos.js --progresso 1 --espera 25 $U1 $U2 >/dev/null; rc=$?
 docker start besu-no3 besu-no4 >/dev/null
 espera_rede $U1 $U2 $U3 $U4 && ok "rede retomou ao voltar o quórum" || falha "rede não retomou"
 
-echo "== 4. nó adultera o próprio histórico =="
-./adulterar-no.sh 2 >/dev/null 2>&1 || echo "  (aviso: adulterar-no.sh não encontrou arquivo para corromper)"
-sleep 15
+echo "== 4. nó REESCREVE o próprio histórico (genesis alterado) =="
+export COMPOSE_ARQ=docker-compose.local.yml
+./adulterar-no.sh 2 historico >/dev/null 2>&1 || falha "adulterar-no.sh historico não executou"
+sleep 25
 node verificar-nos.js --progresso 2 --espera 40 $U1 $U3 $U4 >/dev/null && ok "os demais validadores seguem em consenso e produzindo blocos" || falha "rede afetada pelo nó adulterado"
 node verificar-nos.js $U1 $U2 $U3 $U4 >/tmp/vj_adulteracao.txt 2>&1; rc=$?
-if [ $rc -eq 2 ]; then ok "nó adulterado DETECTADO (histórico diverge da maioria)";
-elif grep -q "INATIVO" /tmp/vj_adulteracao.txt; then ok "nó adulterado recusou-se a operar (banco corrompido) e foi isolado";
-else falha "nó adulterado passou despercebido (rc=$rc)"; fi
+# Estrito: só passa se o nó foi apontado como DIVERGENTE (saída 2). Nó parado/inativo NÃO conta como detecção.
+if [ $rc -eq 2 ] && grep -q "DIVERGENTE: $U2" /tmp/vj_adulteracao.txt; then ok "nó adulterado DETECTADO: hash do bloco 0 diverge da maioria"; else falha "nó adulterado não foi apontado como divergente (rc=$rc)"; fi
+grep -q "$U2  altura=0  pares=0" /tmp/vj_adulteracao.txt && ok "a rede ISOLOU o nó adulterado (0 pares, sem blocos aceitos)" || falha "nó adulterado ainda tem pares ou avançou"
 ./recuperar-no.sh 2 >/dev/null 2>&1
 espera_rede $U1 $U2 $U3 $U4 && ok "após recuperar-no.sh o nó ressincronizou e concorda com a rede" || falha "nó não reintegrou"
+
+echo "== 5. corrupção de disco (informativo: corrupção acidental não vira histórico falso) =="
+./adulterar-no.sh 2 disco >/dev/null 2>&1 || echo "  (aviso: sem arquivo de banco para corromper)"
+sleep 15
+node verificar-nos.js --progresso 2 --espera 40 $U1 $U3 $U4 >/dev/null && ok "demais validadores seguem em consenso com o nó corrompido" || falha "rede afetada pela corrupção"
+node verificar-nos.js $U1 $U2 $U3 $U4 >/tmp/vj_disco.txt 2>&1; rc=$?
+{ [ $rc -eq 0 ] || [ $rc -eq 2 ] || grep -q INATIVO /tmp/vj_disco.txt; } && ok "nó corrompido: ou voltou a concordar com a rede (rc=$rc) ou foi apontado/isolado" || falha "resultado inesperado (rc=$rc)"
+./recuperar-no.sh 2 >/dev/null 2>&1
+espera_rede $U1 $U2 $U3 $U4 && ok "nó recuperado concorda com a rede" || falha "nó não reintegrou"
 
 echo; echo "Resultado: $OK passaram, $FALHAS falharam."; [ $FALHAS -eq 0 ]

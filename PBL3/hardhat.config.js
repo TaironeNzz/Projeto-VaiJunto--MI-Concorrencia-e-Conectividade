@@ -23,7 +23,12 @@ module.exports = {
       evmVersion: "paris",
     },
   },
-  networks: { besu: besuNetwork },
+  networks: {
+    besu: besuNetwork,
+    // Node de desenvolvimento (`npx hardhat node`) usado por test:contratos e test:e2e. O projeto assume gás zero
+    // (como no Besu, min-gas-price=0): sem a taxa-base zero, as transações assinadas com maxFeePerGas=0 são recusadas.
+    hardhat: { initialBaseFeePerGas: 0, gasPrice: 0 },
+  },
   paths: {
     sources: "./contracts",
     tests: "./contracts-test",

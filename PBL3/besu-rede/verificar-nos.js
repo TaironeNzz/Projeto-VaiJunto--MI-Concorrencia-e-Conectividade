@@ -56,7 +56,7 @@ async function hashes(url, ate) {
       const p = (await rpc(u, { jsonrpc: "2.0", id: 1, method: "net_peerCount", params: [] })).result;
       const v = (await rpc(u, { jsonrpc: "2.0", id: 1, method: "qbft_getValidatorsByBlockNumber", params: ["latest"] })).result;
       console.log(`  ${u}  altura=${h}  pares=${p ? hex(p) : "?"}  validadores=${v ? v.length : "?"}`);
-      ativos.push({ url: u, altura: h });
+      ativos.push({ url: u, altura: h, pares: p ? hex(p) : undefined });
     } catch (e) { console.log(`  ${u}  INATIVO (${e.name === "AbortError" ? "timeout" : e.message})`); }
   }
   if (ativos.length < 2) { console.log("Menos de 2 nós ativos: nada a comparar."); process.exit(1); }
@@ -79,7 +79,7 @@ async function hashes(url, ate) {
     }
   }
   if (divergencia) {
-    for (const a of ativos) if (a.divergente !== undefined) console.log(`  >> ${a.url} tem histórico diferente da maioria a partir do bloco ${a.divergente}: deve ser REJEITADO/ressincronizado.`);
+    for (const a of ativos) if (a.divergente !== undefined) console.log(`  >> ${a.url} tem histórico diferente da maioria a partir do bloco ${a.divergente}: deve ser REJEITADO/ressincronizado.${a.pares === 0 ? " (já isolado pela rede: 0 pares, nenhum validador aceitou o histórico dele)" : ""}`);
     process.exit(2);
   }
   console.log(`  OK: ${ativos.length} nós ativos concordam em todos os ${H + 1} blocos (0..${H}).`);

@@ -24,9 +24,14 @@ apresentação; a 14 lista os limites conhecidos. Detalhes dos contratos e fluxo
         QBFT: 4 validadores · rede PERMISSIONADA (allowlist de enodes) · chainId 1337
 ```
 
-* **Nós da rede:** 4 validadores Besu, um por computador. Os nós 1, 2 e 3 são operados pelas empresas 1, 2 e 3; o
-  nó 4 é um validador neutro do consórcio (auditoria). Com 4 validadores a rede tolera **1** falha (seção 2); com 3 não
-  toleraria nenhuma.
+* **Nós da rede:** 4 validadores Besu, um por computador. Os nós 1, 2 e 3 são operados pelas empresas 1, 2 e 3. O nó 4 é
+  operado por um **participante independente das empresas** (no laboratório, o computador do auditor do consórcio:
+  sem servidor de empresa e sem carteira de governança). Ele existe por dois motivos: com 4 validadores a rede tolera
+  **1** falha (seção 2; com só 3 não toleraria nenhuma) e há sempre uma cópia do ledger que nenhuma empresa controla.
+  Limite honesto de confiança: forjar um bloco exige **3 de 4** assinaturas, então duas empresas conluiadas não
+  conseguem sozinhas; três validadores conluiados conseguiriam produzir uma cadeia alternativa, e o que impede que ela
+  passe despercebida é a finalidade imediata do QBFT (nenhum nó honesto desfaz blocos) somada à comparação de hashes
+  (`verificar-nos.js`) com o nó independente.
 * **Como as empresas se integram:** cada servidor C fala JSON-RPC **com o Besu do próprio computador**
   (`BESU_RPC_URL`). Ele (a) informa ao cliente o `chainId`, o nonce e os endereços dos contratos, (b) repassa a
   transação **já assinada** pelo usuário, (c) consulta o estado (`eth_call`) e (d) só aciona funções que **qualquer
@@ -57,8 +62,10 @@ Contratos (`contracts/`):
   imediata** (não existe bifurcação a desfazer).
 * **Quantos nós podem falhar:** com n = 4 validadores, f = ⌊(n−1)/3⌋ = **1**. Com 3 de 4 ativos a rede continua
   produzindo blocos; com 2 de 4 ela **para** (prefere segurança a disponibilidade: nunca confirma sem quórum).
-* **Nó que volta:** ao religar, o Besu sincroniza os blocos que perdeu a partir dos pares e volta a validar. Se o banco
-  dele foi corrompido/adulterado, ele é descartado e ressincronizado (`besu-rede/recuperar-no.sh`).
+* **Nó que volta:** ao religar, o Besu sincroniza os blocos que perdeu a partir dos pares e volta a validar. Se o
+  histórico dele foi adulterado, ele é descartado e ressincronizado do zero (`besu-rede/recuperar-no.sh`). Depois de
+  perder o quórum (2 nós parados) o QBFT pode levar alguns segundos extras para retomar a produção de blocos
+  (aumento do tempo de rodada); os testes esperam isso com novas tentativas.
 * **Comprovação:** `testes/teste_rede_besu.sh` (seção 10) derruba 1 nó, depois 2, e religa.
 
 ## 3. Imutabilidade e adulteração
@@ -67,10 +74,16 @@ Contratos (`contracts/`):
   estado. Alterar qualquer registro antigo muda o hash daquele bloco e de **todos os seguintes**.
 * Um bloco só vale com as **assinaturas de 2/3+ dos validadores** (`committed seals` no `extraData`). Um nó sozinho
   não consegue fabricar um histórico alternativo aceito pelos demais.
-* **Demonstração** (seção 13): `besu-rede/adulterar-no.sh N` corrompe o banco do nó N; os outros validadores seguem
-  em consenso e `node besu-rede/verificar-nos.js <urls>` compara o hash de **todos os blocos** nos nós e aponta o que
-  diverge da maioria (e o primeiro bloco divergente). `besu-rede/recuperar-no.sh N` o reintegra. Nada disso exige
-  intervenção manual na rede: a rejeição é do próprio protocolo.
+* **Demonstração** (seção 13): `besu-rede/adulterar-no.sh N` faz o nó N **reescrever o próprio histórico**: apaga o
+  banco e reinicia com um genesis em que um saldo foi inventado. Isso muda o hash do bloco 0 e, portanto, o de todos os
+  blocos seguintes. Resultado verificado com o Besu 26.2.0 (4 validadores reais): os pares **recusam** o nó (genesis
+  diferente ⇒ **0 pares**), ele não consegue as assinaturas de 2/3+ e fica parado no bloco 0, enquanto os outros 3
+  continuam produzindo blocos; `node besu-rede/verificar-nos.js <urls>` aponta o nó e o bloco divergente (saída 2).
+  `besu-rede/recuperar-no.sh N` restaura a configuração oficial e o nó ressincroniza. A rejeição é do protocolo, sem
+  intervenção manual.
+* O modo `adulterar-no.sh N disco` (corromper bytes do RocksDB) foi mantido só como contraste: nos testes o Besu
+  tolerou a corrupção (reaplica o log de escrita) e o nó voltou a concordar com a rede. Ou seja, corrupção acidental de
+  disco não vira histórico falso, mas **não é** a demonstração de adulteração: a demonstração é o modo `historico`.
 * No nível dos contratos não há função para editar/apagar: eventos do Registro e registros de reputação são
   **append-only**.
 
@@ -94,6 +107,26 @@ Contratos (`contracts/`):
    assina `confirmPassengerCompletion`.
 3. **Liberação:** `releasePayment` exige todos os trechos + passageiro. Os pagamentos a **todos** os motoristas,
    de empresas distintas, ocorrem **na mesma transação EVM**: ou todos recebem ou nenhum (reverte).
+   **Pagamento à empresa (modo empresa).** O consórcio registra, por decisão do multisig 2-de-3, a carteira de cada
+   empresa (`definirCarteiraEmpresa`) e passa a exigir que todo trecho pertença a uma empresa registrada
+   (`setExigirEmpresa`). Nesse modo o valor de cada trecho vai, na mesma transação, para a **carteira da empresa do
+   motorista** e o contrato grava o repasse devido a ele (`RepasseDevido`). O repasse (`repassar`) é uma função do
+   contrato: qualquer pessoa pode acioná-la depois que a empresa autorizou o escrow (`approve`), ele só ocorre uma vez
+   por trecho e o estado pendente/feito é público (`scripts/repasses.js pendentes <id>`, `scripts/auditar.js
+   itinerario <id>`). Assim o motorista que diz "nunca recebi" e a empresa que diz "já repassei" são conferidos na
+   cadeia, não em relatório. Se a empresa não repassar, a pendência fica visível para todo o consórcio; o contrato não
+   consegue forçar a empresa a manter saldo (isso exigiria custódia). Sem `EMPRESAS_CARTEIRAS` no deploy o escrow
+   paga direto ao motorista (modo original); o e2e roda nesse modo e o modo empresa é coberto pelos testes de contrato.
+   A empresa do trecho é a declarada no cadastro; declarar outra só desvia o pagamento do próprio motorista, e
+   `exigirEmpresa` impede que ele escape da intermediação usando uma empresa não registrada.
+
+   **Saídas de emergência (nada fica preso).** (a) `encerrarPorPrazo`: 72 h (`janelaPosViagem`, ajustável pelo multisig)
+   depois da partida do último trecho, qualquer pessoa encerra: trechos concluídos são pagos e o valor de trecho **não
+   concluído** (motorista ausente) volta ao passageiro; se o passageiro ficou em silêncio e todos concluíram, todos são
+   pagos. (b) `contestar`: o passageiro, depois da partida, trava a liberação e o cancelamento; só o multisig do
+   consórcio decide com `resolverDisputa(id, refundBps)`, dividindo o valor entre passageiro e motoristas. Quem decide
+   a disputa são as empresas (2 de 3), que são partes interessadas; é uma arbitragem do consórcio, não uma prova
+   matemática de quem tem razão.
 4. **Consistência com a reserva atômica (2PC):** o coordenador só envia a transação ao Besu **depois do COMMIT** dos
    participantes; confere pelo recibo o evento `ReservationFunded` (valor e passageiro) e que os trechos gravados no
    ledger são **exatamente** os do 2PC. Se o escrow é rejeitado (saldo insuficiente etc.), os assentos são
@@ -120,8 +153,15 @@ Contratos (`contracts/`):
 
 * `recordReview` (1–5), `recordIncident` (ausência no embarque, denúncia) e `registrarCancelamentoTardio` gravam
   registros **na carteira do usuário**, não na empresa. Regras: avaliar exige participar de itinerário **já pago**
-  (quem não viajou não avalia), sem duplicidade e sem auto-avaliação; ausência só após o horário de partida; o
+  (quem nunca pagou um itinerário com aquele motorista não avalia; o contrato **não** prova que a viagem física
+  aconteceu), sem duplicidade por itinerário e sem auto-avaliação; ausência só após o horário de partida; o
   cancelamento tardio é **derivado do estado do escrow** (nem o servidor decide).
+* **Avaliações repetidas:** o histórico bruto guarda todas as notas, mas `mediaDistintaCents` e `avaliadoresDistintos`
+  contam cada carteira avaliadora **uma vez** por alvo (a primeira nota). Uma carteira que se avalia mil vezes vale um
+  voto. Limite honesto: quem controla **várias carteiras** e tem VJT pode pagar a si mesmo e se avaliar sem custo (o
+  gás é zero e o VJT volta para quem pagou); a rede não consegue distinguir isso de passageiros diferentes sem
+  identidade verificada (KYC pelas empresas) ou custo por avaliação. O leitor deve olhar `avaliadoresDistintos` e
+  `primeiroRegistroEm`, não só a média.
 * Não existe função para editar/apagar/ocultar: nenhuma empresa consegue esconder uma nota. Comentários ficam fora da
   cadeia; só o **hash** da evidência é gravado.
 * **Mudança de empresa:** a reputação é indexada pela **carteira**; o motorista que muda de empresa mantém a carteira e
@@ -158,14 +198,16 @@ node besu-rede/verificar-nos.js http://ip1:8545 http://ip2:8545 …   # os nós 
 
 | Comando | O que prova |
 |---|---|
-| `npm run test:contratos` (com `npx hardhat node`, `RPC_URL`) | 20 cenários: emissão 2-de-3, **gasto duplo** (saldo insuficiente, trecho lotado), **pagamento atômico** a vários motoristas, cancelamentos, reputação e abusos |
+| `npm run test:contratos` (com `npx hardhat node`, `RPC_URL`) | 31 cenários: emissão 2-de-3, **gasto duplo** (saldo insuficiente, trecho lotado), **pagamento atômico** a vários motoristas, cancelamentos, reputação e abusos; **pagamento à empresa e repasse**, empresa não registrada, **motorista ausente**, passageiro silencioso, **disputa** com arbitragem do multisig, reputação por avaliador distinto, conservação de VJT |
 | `npm run test:e2e` | 19 cenários ponta a ponta com 3 servidores C + contratos + usuários assinando (itinerário de 2 empresas, fraudes de assinatura, reputação) |
 | `npm run test:abi` | o codificador ABI em C gera os mesmos bytes que o `ethers` |
-| `npm run test:rede` (docker) | **falha de nós** (1 caído continua; 2 caídos para; religar sincroniza) e **adulteração de histórico** (detectada/rejeitada, nó recuperado) — `testes/teste_rede_besu.sh` |
+| `npm run test:rede` (docker) | **falha de nós** (1 caído continua; 2 caídos para; religar sincroniza) e **reescrita de histórico** (nó apontado como divergente, 0 pares, demais em consenso, nó recuperado). O teste é estrito: nó apenas parado não conta como detecção — `testes/teste_rede_besu.sh` |
 | `node scripts/auditar.js verificar` | auditoria independente do ledger |
 
 `test:contratos` e `test:e2e` usam o node do Hardhat (rápido, avança o relógio com `evm_increaseTime`); `test:rede` usa
-o **Besu real** em contêineres. Use um node novo a cada execução do e2e.
+o **Besu real** em contêineres. Use um node novo a cada execução do e2e. O node do Hardhat precisa de **taxa-base
+zero** (o projeto assume gás zero): `networks.hardhat.initialBaseFeePerGas: 0` no `hardhat.config.js`, senão as
+transações assinadas com `maxFeePerGas=0` são recusadas.
 
 ## 11. Emulação (Docker, computadores distintos)
 
@@ -200,6 +242,10 @@ export DEPLOYER_PRIVATE_KEY=0x8f2a55949038a9610f50fb23b5883af3b4ecb3c3bb792cbcef
 export SIGNER_KEYS=0x8f2a55949038a9610f50fb23b5883af3b4ecb3c3bb792cbcefbd1542c692be63,0xc87509a1c067bbde78beb793e6fa76530b6382a4c0241e5e4a9ec0a0f44dc0d3,0xae6ae8e5ccbfb04590405997ee2d52d2b330726137b875053c36d94e974d162f
 MINT_TO=0x<carteira do passageiro> node contracts-test/deploy_dev.js | tee deploy.env
 ```
+Para o **pagamento à empresa**, acrescente `EMPRESAS_CARTEIRAS="1=0x<carteira empresa 1>,2=0x<...>,3=0x<...>"`: o multisig
+registra as carteiras e passa a exigir empresa registrada. Depois de uma viagem, cada empresa autoriza o escrow uma vez
+(`EMPRESA_PRIVATE_KEY=0x.. node scripts/repasses.js aprovar max`) e o repasse é executado por qualquer um
+(`PRIVATE_KEY=0x.. node scripts/repasses.js executar 0x<reservationId>`).
 `deploy.env` imprime `BESU_CHAIN_ID`, `VAIJUNTO_TOKEN_ADDRESS`, `BESU_ESCROW_ADDRESS`, `VAIJUNTO_REGISTRO_ADDRESS`,
 `VAIJUNTO_REPUTACAO_ADDRESS`. Copie-o para os computadores das empresas. (Alternativa: `npm run deploy:besu`.)
 
@@ -227,15 +273,26 @@ e `npm run test:e2e`.
    e consulta da reputação por outra empresa — item 7.
 4. **Falha:** `docker stop besu-no4` → `verificar-nos.js --progresso 2` (rede segue) → fazer outra reserva → `docker
    start besu-no4` → conferir que sincroniza — item 2.
-5. **Adulteração:** `./adulterar-no.sh 2` no computador 2 → mostrar que os demais continuam e
-   `verificar-nos.js` aponta o nó divergente (ou que ele nem sobe) → `./recuperar-no.sh 2` — item 3.
-6. Auditoria de um itinerário/saldo/usuário com `scripts/auditar.js` contra o nó de outra empresa — item 9.
+5. **Adulteração:** `./adulterar-no.sh 2` no computador 2 (o nó reescreve o próprio histórico) → mostrar `0 pares` no
+   nó 2, os demais produzindo blocos e `verificar-nos.js` apontando o nó 2 e o bloco 0 divergentes → `./recuperar-no.sh 2`
+   e `verificar-nos.js` de novo (volta a concordar) — item 3. Se o tutor pedir outra forma de adulterar, explique que
+   sem 3 das 4 assinaturas nenhum nó sozinho consegue um bloco aceito.
+6. (Modo empresa) mostrar `scripts/repasses.js pendentes <id>`: a empresa recebeu, o repasse está PENDENTE → a empresa
+   aprova → `executar` → FEITO — item 5. Motorista ausente / passageiro silencioso: `encerrarPorPrazo` (teste de contrato).
+7. Auditoria de um itinerário/saldo/usuário com `scripts/auditar.js` contra o nó de outra empresa — item 9.
 
 ## 14. Limites conhecidos
 
-* **Liberação do pagamento depende de duas confirmações** (todos os motoristas + passageiro). Não há prazo automático:
-  se o passageiro nunca confirmar, o valor fica no escrow até um cancelamento. É uma decisão de projeto (evita pagar por
-  viagem não feita); um timeout/disputa seria a evolução natural.
+* **Prazo e disputa:** nenhum valor fica preso para sempre (`encerrarPorPrazo`, `contestar`/`resolverDisputa`), mas o
+  prazo padrão é 72 h após a última partida e a disputa é decidida pelo multisig das empresas (partes interessadas).
+  Um passageiro que perde a janela sem contestar tem os trechos concluídos pagos.
+* **Pagamento à empresa:** o contrato registra e permite executar o repasse, mas não custodia o dinheiro da empresa: se
+  ela gastar o saldo e revogar a autorização, o repasse falha, e a pendência permanece pública. O e2e com servidores em
+  C roda no modo direto; o modo empresa é validado pelos testes de contrato e por um teste de fumaça do fluxo em C
+  (os cenários só divergem nas asserções de saldo do motorista).
+* **Reputação e várias carteiras:** a média por avaliador distinto não impede quem controla várias carteiras (ver seção 7).
+* **Nó 4:** é independente das empresas, mas continua sendo um validador; três validadores conluiados poderiam produzir
+  uma cadeia alternativa (seção 1).
 * A identidade é a **carteira** (sem KYC); chave privada perdida não é recuperável.
 * O contrato prova **quem** registrou uma denúncia/ausência e **quando**, não que ela seja verdadeira.
 * Chaves de nó e contas do `genesis.json` são **de laboratório** e públicas; numa implantação real, cada empresa gera a

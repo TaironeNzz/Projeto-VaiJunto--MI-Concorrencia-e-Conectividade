@@ -274,6 +274,9 @@ contract VaiJuntoRegistro {
         return (it.passageiro, it.status, it.criadoEm, it.encerradoEm, it.trechos);
     }
 
+    /// @dev Empresa declarada pelo motorista no cadastro do trecho (o escrow a usa para achar a carteira da empresa).
+    function empresaDoTrecho(bytes32 id) external view returns (uint32) { return trechos[id].empresaId; }
+
     function statusItinerario(bytes32 id) external view returns (StatusItinerario) { return itinerarios[id].status; }
 
     function totalTrechos() external view returns (uint256) { return todosTrechos.length; }
