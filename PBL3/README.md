@@ -348,11 +348,11 @@ export SIGNER_KEYS=0x8f2a55949038a9610f50fb23b5883af3b4ecb3c3bb792cbcefbd1542c69
 
 | Quero… | Use |
 |---|---|
-| Testar tudo no meu computador, ensaiar a apresentação | **Modo A: mesma máquina** (12.3) |
-| Apresentar no laboratório, com 4 computadores | **Modo B: máquinas distintas** (12.4) |
-| Só rodar os testes automatizados / desenvolver | **Modo C: sem Docker** (12.5) |
+| Testar tudo no meu computador | **Modo A: mesma máquina** (12.3) |
+| Testar com 4 computadores | **Modo B: máquinas distintas** (12.4) |
+| Só rodar os testes automatizados | **Modo C: sem Docker** (12.5) |
 
-### 12.3 Modo A: tudo na mesma máquina (ensaio)
+### 12.3 Modo A: tudo na mesma máquina
 
 **A1. Rede Besu com 4 validadores** (um computador, 4 contêineres):
 ```bash
@@ -403,7 +403,7 @@ node scripts/auditar.js saldo 0x<carteira>
 node scripts/auditar.js verificar
 ```
 
-**A7. Provocar falhas** (o que o tutor pede na arguição):
+**A7. Provocar falhas**:
 ```bash
 docker stop besu-no4 && docker start besu-no4          # um validador cai e volta
 docker kill empresa2 && docker start empresa2           # uma empresa cai e volta
@@ -418,7 +418,7 @@ docker compose down -v
 docker compose -f besu-rede/docker-compose.local.yml down -v
 ```
 
-### 12.4 Modo B: máquinas distintas (laboratório)
+### 12.4 Modo B: máquinas distintas
 
 **B0. Planejamento.** Exemplo com 4 computadores (use os IPs reais, `hostname -I`, no lugar de `192.168.0.11–14`):
 
@@ -486,7 +486,7 @@ export RPC_URL=http://192.168.0.11:8545
 node scripts/emitir.js 0x<carteira do passageiro> 500
 ```
 
-**B8. Provocar falhas na apresentação** (cada comando no computador indicado):
+**B8. Provocar falhas** (cada comando no computador indicado):
 ```bash
 # PC4: um validador cai e volta (a rede segue com 3 de 4)
 docker stop besu-no4;  docker start besu-no4
@@ -498,9 +498,9 @@ docker kill empresa2;  docker start empresa2
 node besu-rede/verificar-nos.js http://192.168.0.11:8545 http://192.168.0.12:8545 http://192.168.0.13:8545 http://192.168.0.14:8545
 ```
 
-**B9. Checklist, 30 minutos antes de apresentar:** (1) `verificar-nos.js` com os 4 nós `OK`; (2) `deploy.env` **do deploy
+**B9. Checklist** (1) `verificar-nos.js` com os 4 nós `OK`; (2) `deploy.env` **do deploy
 atual** nos PCs 1–3; (3) `docker logs empresaN` mostra `Integracao Besu ativa`; (4) passageiro com saldo
-(`auditar.js saldo`); (5) ensaie uma reserva completa e uma queda de nó; (6) firewall liberado nas portas acima.
+(`auditar.js saldo`); (5) tente fazer uma reserva completa e uma queda de nó; (6) firewall liberado nas portas acima.
 
 ### 12.5 Modo C: sem Docker (desenvolvimento e testes automatizados)
 
