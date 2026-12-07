@@ -26,3 +26,6 @@ besu-rede/config/static-nodes.json
 besu-rede/config/permissions_config.toml
 deployments/*.json
 !deployments/.gitkeep
+
+# gerado por besu-rede/adulterar-no.sh (genesis alterado de demonstração)
+besu-rede/adulterado/

@@ -53,6 +53,12 @@ contract VaiJuntoReputation {
     mapping(bytes32 => mapping(address => mapping(address => mapping(uint8 => bool)))) public incidentReported;
     mapping(bytes32 => bool) public lateCancellationRecorded;
 
+    // Métrica resistente a repetição: cada AVALIADOR distinto conta uma vez por alvo (sua primeira nota).
+    // Uma carteira que se avalia mil vezes continua valendo um voto. (Não impede várias carteiras: ver README.)
+    mapping(address => mapping(address => bool)) private jaAvaliou;   // alvo => avaliador => já avaliou?
+    mapping(address => uint32) public avaliadoresDistintos;
+    mapping(address => uint32) public somaNotasDistintas;
+
     event ReputationRecorded(
         uint256 indexed recordId,
         bytes32 indexed reservationId,
@@ -95,6 +101,11 @@ contract VaiJuntoReputation {
 
         if (hasReviewed[reservationId][msg.sender][subject]) revert DuplicateRecord();
         hasReviewed[reservationId][msg.sender][subject] = true;
+        if (!jaAvaliou[subject][msg.sender]) {
+            jaAvaliou[subject][msg.sender] = true;
+            avaliadoresDistintos[subject] += 1;
+            somaNotasDistintas[subject] += score;
+        }
         _append(reservationId, msg.sender, subject, RecordType.Review, score, evidenceHash);
     }
 
@@ -172,6 +183,12 @@ contract VaiJuntoReputation {
     /// @notice Resumo da reputação de um usuário COMO ALVO de avaliações/ocorrências.
     function getSummary(address user) external view returns (Summary memory) {
         return summaries[user];
+    }
+
+    /// @notice Média em centésimos contando cada avaliador distinto uma só vez (primeira nota dele). Zero sem avaliações.
+    function mediaDistintaCents(address user) external view returns (uint256) {
+        uint32 n = avaliadoresDistintos[user];
+        return n == 0 ? 0 : (uint256(somaNotasDistintas[user]) * 100) / n;
     }
 
     /// @notice Média das notas em centésimos (475 = 4,75). Zero quando ainda não há avaliações.

@@ -75,7 +75,8 @@ async function reputacao(c, addr) {
     if (t === 0) { calc.reviews++; calc.soma += BigInt(r.score); } else if (t === 1) calc.noShows++; else if (t === 2) calc.tardios++; else calc.denuncias++;
   }
   const confere = calc.reviews === s.reviews && calc.soma === s.scoreSum && calc.noShows === s.noShows && calc.tardios === s.lateCancellations && calc.denuncias === s.complaints;
-  console.log(`Reputação de ${addr}: ${s.reviews} avaliações, média ${(Number(await c.rep.averageScoreCents(addr)) / 100).toFixed(2)}, ` +
+  console.log(`Reputação de ${addr}: ${s.reviews} avaliações (${await c.rep.avaliadoresDistintos(addr)} avaliadores distintos), ` +
+    `média ${(Number(await c.rep.averageScoreCents(addr)) / 100).toFixed(2)} (por avaliador distinto: ${(Number(await c.rep.mediaDistintaCents(addr)) / 100).toFixed(2)}), ` +
     `ausências ${s.noShows}, cancelamentos tardios ${s.lateCancellations}, denúncias ${s.complaints}`);
   linhas.forEach((l) => console.log(l));
   console.log(`Contadores recalculados dos registros brutos: ${confere ? "CONFEREM" : "DIVERGEM (!!)"}`);
@@ -97,11 +98,16 @@ async function main() {
   if (cmd === "itinerario") {
     const it = await c.registro.getItinerario(arg);
     const r = await c.escrow.getReservation(arg);
-    console.log(`Itinerário ${arg}\n  passageiro ${it.passageiro}\n  registro: ${["", "RESERVADO", "CONCLUIDO", "CANCELADO"][Number(it.status)]}  escrow: ${["", "BLOQUEADO", "PAGO", "CANCELADO"][Number(r.status)]}  total ${vjt(r.totalAmount)}`);
+    console.log(`Itinerário ${arg}\n  passageiro ${it.passageiro}\n  registro: ${["", "RESERVADO", "CONCLUIDO", "CANCELADO"][Number(it.status)]}  escrow: ${["", "BLOQUEADO", "PAGO", "CANCELADO", "LIQUIDADO_POR_PRAZO_OU_DISPUTA"][Number(r.status)]}  total ${vjt(r.totalAmount)}`);
+    const pz = await c.escrow.getPrazos(arg);
+    console.log(`  encerrável por prazo a partir de ${hora(pz.encerravelEm)}  contestada=${pz.contestada}`);
     for (let i = 0; i < it.ids.length; i++) {
       const s = await c.escrow.getSegment(arg, i);
       const t = await c.registro.getTrecho(it.ids[i]);
-      console.log(`  trecho ${i}: ${t.origem}->${t.destino} motorista ${s.wallet} recebe ${vjt(s.amount)} concluído=${s.completed}`);
+      console.log(`  trecho ${i}: ${t.origem}->${t.destino} motorista ${s.wallet} valor ${vjt(s.amount)} concluído=${s.completed}`);
+      const rp = await c.escrow.getRepasse(arg, i);
+      if (rp.recebedor !== ethers.ZeroAddress && rp.recebedor.toLowerCase() !== s.wallet.toLowerCase())
+        console.log(`     pago à EMPRESA ${rp.recebedor}: repasse ao motorista ${vjt(rp.valorRepassar)} -> ${rp.repassadoAoMotorista ? "FEITO" : "PENDENTE"}`);
     }
     (await eventos(c, await c.registro.eventosDoItinerario(arg))).forEach((l) => console.log(l));
     return;

@@ -20,7 +20,7 @@ services:
       - "30303:30303/udp"
       - "8545:8545/tcp"
     volumes:
-      - ./config:/config:ro
+      - ${CONFIG_DIR:-./config}:/config:ro      # CONFIG_DIR só é usado por adulterar-no.sh (genesis alterado)
       - ./nos/no${NO}:/opt/besu/keys:ro
       - besu-data:/opt/besu/data
 volumes:

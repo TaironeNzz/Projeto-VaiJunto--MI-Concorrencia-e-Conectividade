@@ -234,6 +234,162 @@ async function main() {
   const soma = (await Promise.all([P, await end(pax2), A, B].map((x) => token.balanceOf(x)))).reduce((a, b) => a + b, 0n);
   assert.equal(soma, tot);
   ok("conservação: nenhum VJT foi criado/perdido (soma dos saldos == oferta emitida)");
+
+  // =====================================================================================================
+  // PARTE 2 — pagamento à empresa + repasse, saídas de emergência (prazo/disputa) e reputação distinta
+  // =====================================================================================================
+  async function governar(alvo, dados) {
+    await (await gov.connect(o1).submitTransaction(await alvo.getAddress(), 0, dados)).wait();
+    const id = (await gov.transactionCount()) - 1n;
+    await (await gov.connect(o2).confirmTransaction(id)).wait();
+    await (await gov.connect(o2).executeTransaction(id)).wait();
+  }
+  const E1 = await end(o1), E2 = await end(o2); // carteiras de governança das empresas 1 e 2
+  const escrowAddr = await escrow.getAddress();
+  const saldo = (x) => token.balanceOf(x);
+  await emitir(await end(pax), 1000n * E18);
+  await emitir(await end(pax2), 1000n * E18);
+  await (await token.connect(pax).approve(escrowAddr, 10n ** 30n)).wait();
+  await (await token.connect(pax2).approve(escrowAddr, 10n ** 30n)).wait();
+
+  // ---- 21. empresa recebe; motorista só recebe via repasse registrado na rede
+  await esperaRevert(escrow.connect(intruso).definirCarteiraEmpresa(1, E1), "NotGovernance");
+  await esperaRevert(escrow.connect(intruso).setExigirEmpresa(true), "NotGovernance");
+  await governar(escrow, escrow.interface.encodeFunctionData("definirCarteiraEmpresa", [1, E1]));
+  await governar(escrow, escrow.interface.encodeFunctionData("definirCarteiraEmpresa", [2, E2]));
+  assert.equal(await escrow.carteiraEmpresa(1), E1);
+  ok("carteira das empresas só é registrada pelo multisig do consórcio (2 de 3)");
+
+  const pF = (await agora()) + 3 * 86400;
+  await (await registro.connect(drvA).registrarTrecho(1, 60, "Feira", "Salvador", pF, 2, 10n * E18)).wait();
+  await (await registro.connect(drvB).registrarTrecho(2, 61, "Salvador", "Ilheus", pF + 600, 2, 20n * E18)).wait();
+  const f1 = await registro.calcularTrechoId(1, 60, A), f2 = await registro.calcularTrechoId(2, 61, B);
+  const R5 = ethers.id("E1-0500");
+  await (await escrow.connect(pax).reserveItinerary(R5, [f1, f2])).wait();
+  await avancar(3 * 86400 + 700);
+  await (await escrow.connect(drvA).markSegmentCompleted(R5, 0)).wait();
+  await (await escrow.connect(drvB).markSegmentCompleted(R5, 1)).wait();
+  await (await escrow.connect(pax).confirmPassengerCompletion(R5)).wait();
+  const a0 = await saldo(A), b0 = await saldo(B), e10 = await saldo(E1), e20 = await saldo(E2);
+  await (await escrow.connect(intruso).releasePayment(R5)).wait();
+  assert.equal(await saldo(A), a0); assert.equal(await saldo(B), b0);            // motoristas ainda não receberam
+  assert.equal(await saldo(E1), e10 + 10n * E18); assert.equal(await saldo(E2), e20 + 20n * E18); // empresas receberam
+  let rp = await escrow.getRepasse(R5, 0);
+  assert.equal(rp.recebedor, E1); assert.equal(rp.motorista, A); assert.equal(rp.valorRepassar, 10n * E18); assert.equal(rp.repassadoAoMotorista, false);
+  ok("pagamento vai para a carteira da EMPRESA de cada motorista, na mesma transação, e o repasse devido fica registrado");
+
+  await esperaRevert(escrow.repassar(R5, 0), "InsufficientAllowance");            // empresa ainda não autorizou o escrow
+  await (await token.connect(o1).approve(escrowAddr, 10n * E18)).wait();
+  await (await escrow.connect(intruso).repassar(R5, 0)).wait();                    // qualquer um aciona; a rede executa
+  assert.equal(await saldo(A), a0 + 10n * E18); assert.equal(await saldo(E1), e10);
+  assert.equal((await escrow.getRepasse(R5, 0)).repassadoAoMotorista, true);
+  await esperaRevert(escrow.repassar(R5, 0), "RepasseIndevido");                   // não repassa duas vezes
+  await esperaRevert(escrow.repassar(R1, 0), "RepasseIndevido");                   // itinerário pago direto: nada a repassar
+  assert.equal((await escrow.getRepasse(R5, 1)).repassadoAoMotorista, false);      // B ainda pendente: auditável
+  await (await token.connect(o2).approve(escrowAddr, 20n * E18)).wait();
+  await (await escrow.repassar(R5, 1)).wait();
+  assert.equal(await saldo(B), b0 + 20n * E18);
+  ok("repasse às empresas é executado pela rede, uma única vez por trecho, e o estado pendente/pago é público");
+
+  // ---- 22. empresa não registrada não contorna a intermediação
+  await governar(escrow, escrow.interface.encodeFunctionData("setExigirEmpresa", [true]));
+  await (await registro.connect(drvA).registrarTrecho(9, 70, "Feira", "Salvador", (await agora()) + 5 * 86400, 2, 10n * E18)).wait();
+  const x9 = await registro.calcularTrechoId(9, 70, A);
+  await esperaRevert(escrow.connect(pax).reserveItinerary(ethers.id("E1-0600"), [x9]), "EmpresaNaoRegistrada");
+  assert.equal((await registro.getTrecho(x9)).reservados, 0n);
+  ok("com exigirEmpresa, motorista de empresa não registrada não consegue vender trecho (evita contornar a empresa)");
+
+  // ---- 23. cancelamento tardio: a retenção também vai para a empresa, com repasse devido
+  await (await registro.connect(drvA).registrarTrecho(1, 80, "Feira", "Salvador", (await agora()) + 3600, 2, 40n * E18)).wait();
+  const g1 = await registro.calcularTrechoId(1, 80, A);
+  const R6 = ethers.id("E1-0700");
+  await (await escrow.connect(pax2).reserveItinerary(R6, [g1])).wait();
+  const e1a = await saldo(E1), a1 = await saldo(A);
+  await (await escrow.connect(pax2).cancelReservation(R6)).wait();
+  assert.equal(await saldo(E1), e1a + 40n * E18); assert.equal(await saldo(A), a1);
+  assert.equal((await escrow.getRepasse(R6, 0)).valorRepassar, 40n * E18);
+  ok("cancelamento a <2h: retenção de 100% vai à empresa do motorista e o repasse devido fica registrado");
+  await (await token.connect(o1).approve(escrowAddr, 40n * E18)).wait();
+  await (await escrow.repassar(R6, 0)).wait();
+  assert.equal(await saldo(A), a1 + 40n * E18);
+
+  // ---- 24. motorista ausente: passageiro recupera o valor do trecho não concluído sem depender de ninguém
+  const pG = (await agora()) + 3 * 86400;
+  await (await registro.connect(drvA).registrarTrecho(1, 90, "Feira", "Humildes", pG, 2, 10n * E18)).wait();
+  await (await registro.connect(drvB).registrarTrecho(2, 91, "Humildes", "Salvador", pG + 600, 2, 20n * E18)).wait();
+  const h1 = await registro.calcularTrechoId(1, 90, A), h2 = await registro.calcularTrechoId(2, 91, B);
+  const R7 = ethers.id("E1-0800");
+  await (await escrow.connect(pax).reserveItinerary(R7, [h1, h2])).wait();
+  await avancar(3 * 86400 + 700);
+  await (await escrow.connect(drvA).markSegmentCompleted(R7, 0)).wait();            // B não aparece
+  await esperaRevert(escrow.encerrarPorPrazo(R7), "TooEarly");
+  await avancar(72 * 3600 + 10);
+  const pb = await saldo(P), e1b = await saldo(E1);
+  await (await escrow.connect(intruso).encerrarPorPrazo(R7)).wait();
+  assert.equal(await saldo(P), pb + 20n * E18);                                    // devolveu o trecho do B
+  assert.equal(await saldo(E1), e1b + 10n * E18);                                  // pagou o trecho concluído do A
+  assert.equal(await escrow.statusOf(R7), 4n);
+  assert.equal((await registro.getItinerario(R7)).status, 2n);
+  await esperaRevert(escrow.releasePayment(R7), "InvalidStatus");
+  await esperaRevert(escrow.encerrarPorPrazo(R7), "InvalidStatus");
+  ok("motorista ausente: após o prazo, qualquer um encerra; concluído é pago e o trecho não cumprido volta ao passageiro");
+
+  // ---- 25. passageiro silencioso: motoristas não ficam com o valor preso
+  const pH = (await agora()) + 3 * 86400;
+  await (await registro.connect(drvA).registrarTrecho(1, 95, "Feira", "Salvador", pH, 2, 5n * E18)).wait();
+  const i1 = await registro.calcularTrechoId(1, 95, A);
+  const R8 = ethers.id("E1-0900");
+  await (await escrow.connect(pax).reserveItinerary(R8, [i1])).wait();
+  await avancar(3 * 86400 + 100);
+  await (await escrow.connect(drvA).markSegmentCompleted(R8, 0)).wait();
+  await esperaRevert(escrow.releasePayment(R8), "PassengerNotConfirmed");
+  await esperaRevert(escrow.encerrarPorPrazo(R8), "TooEarly");
+  await avancar(72 * 3600 + 10);
+  const e1c = await saldo(E1);
+  await (await escrow.connect(intruso).encerrarPorPrazo(R8)).wait();
+  assert.equal(await saldo(E1), e1c + 5n * E18);
+  assert.equal(await escrow.statusOf(R8), 2n);                                     // Paid: libera avaliações
+  ok("passageiro que não confirma nem contesta no prazo: todos os trechos concluídos são pagos (nada fica preso)");
+
+  // ---- 26. disputa: passageiro contesta, só a governança (multisig) resolve
+  const pI = (await agora()) + 3 * 86400;
+  await (await registro.connect(drvB).registrarTrecho(2, 96, "Ilheus", "Itabuna", pI, 2, 20n * E18)).wait();
+  const j1 = await registro.calcularTrechoId(2, 96, B);
+  const R9 = ethers.id("E1-1000");
+  await (await escrow.connect(pax).reserveItinerary(R9, [j1])).wait();
+  await esperaRevert(escrow.connect(pax).contestar(R9), "TooEarly");
+  await avancar(3 * 86400 + 100);
+  await (await escrow.connect(drvB).markSegmentCompleted(R9, 0)).wait();
+  await esperaRevert(escrow.connect(intruso).contestar(R9), "NotPassenger");
+  await (await escrow.connect(pax).contestar(R9)).wait();
+  for (const [f, m] of [[() => escrow.connect(pax).confirmPassengerCompletion(R9), "Disputed"],
+    [() => escrow.releasePayment(R9), "Disputed"], [() => escrow.encerrarPorPrazo(R9), "Disputed"],
+    [() => escrow.connect(pax).cancelReservation(R9), "Disputed"]]) await esperaRevert(f(), m);
+  await esperaRevert(escrow.connect(intruso).resolverDisputa(R9, 5000), "NotGovernance");
+  const pc = await saldo(P), e2c = await saldo(E2);
+  await governar(escrow, escrow.interface.encodeFunctionData("resolverDisputa", [R9, 5000]));
+  assert.equal(await saldo(P), pc + 10n * E18); assert.equal(await saldo(E2), e2c + 10n * E18);
+  assert.equal(await escrow.statusOf(R9), 4n);
+  ok("disputa: contestação trava a liberação; o multisig do consórcio divide o valor (50% / 50%) e o escrow zera");
+
+  // ---- 27. reputação: avaliações repetidas da mesma carteira contam como UM avaliador
+  const antesN = (await rep.getSummary(A)).reviews, dist0 = await rep.avaliadoresDistintos(A);
+  await (await rep.connect(pax).recordReview(R8, A, 1, ethers.id("segunda nota do mesmo passageiro"))).wait();
+  assert.equal((await rep.getSummary(A)).reviews, antesN + 1n);                    // o registro bruto cresce
+  assert.equal(await rep.avaliadoresDistintos(A), dist0);                          // mas o avaliador é o mesmo
+  assert.equal(await rep.mediaDistintaCents(A), 500n);                             // média distinta fica na 1ª nota (5)
+  assert.ok((await rep.averageScoreCents(A)) < 500n);                              // a média bruta caiu com a nota 1
+  ok("reputação: nota repetida da mesma carteira entra no histórico bruto, mas conta um único avaliador na média distinta");
+  await esperaRevert(rep.connect(pax).recordReview(R7, A, 5, ethers.ZeroHash), "InvalidReservation"); // R7 encerrado parcial não libera avaliação
+  ok("itinerário encerrado com trecho não cumprido (Settled) não libera avaliações");
+
+  // ---- conservação final (inclui carteiras das empresas e o escrow)
+  assert.equal(await saldo(escrowAddr), 0n);
+  const tot2 = await token.totalSupply();
+  const soma2 = (await Promise.all([P, await end(pax2), A, B, E1, E2].map((x) => saldo(x)))).reduce((a, b) => a + b, 0n);
+  assert.equal(soma2, tot2);
+  ok("conservação final: com empresas, repasses, prazos e disputas nenhum VJT foi criado ou perdido");
+
   const nEv = await registro.totalEventos();
   assert.ok(nEv >= 15n);
   console.log(`\nTODOS OS ${passos} CENÁRIOS PASSARAM (${nEv} eventos no registro).`);
