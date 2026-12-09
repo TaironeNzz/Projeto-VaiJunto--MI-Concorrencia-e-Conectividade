@@ -13,6 +13,7 @@
 # Prove com:  node verificar-nos.js URL_DE_CADA_NO     (aponta o nó com histórico diferente; saída 2)
 # Reintegrar: ./recuperar-no.sh N
 # Variável COMPOSE_ARQ (padrão docker-compose.no.yml; use docker-compose.local.yml no ensaio com 4 nós numa máquina).
+# Funciona também com 2 nós no mesmo computador: o projeto Compose e as portas do nó N são lidos do próprio contêiner.
 set -euo pipefail
 cd "$(dirname "$0")"
 N="${1:?uso: $0 N (1..4) [historico|disco]}"; MODO="${2:-historico}"
@@ -32,8 +33,14 @@ if [ "$MODO" = "disco" ]; then
 fi
 [ "$MODO" = "historico" ] || { echo "modo inválido: $MODO (use historico|disco)" >&2; exit 1; }
 
-# IP anunciado pelo nó (docker-compose.no.yml exige MEU_IP): lido do contêiner atual.
-MEU_IP="${MEU_IP:-$(docker inspect -f '{{range .Config.Cmd}}{{println .}}{{end}}' "$C" 2>/dev/null | sed -n 's/^--p2p-host=//p')}"
+# Dados do contêiner atual, lidos ANTES de pará-lo: IP anunciado, porta P2P, porta RPC no host e nome do projeto Compose
+# (necessários para recriá-lo igual; com 2 nós no mesmo computador cada um tem portas e projeto próprios).
+_cmd() { docker inspect -f '{{range .Config.Cmd}}{{println .}}{{end}}' "$C" 2>/dev/null; }
+MEU_IP="${MEU_IP:-$(_cmd | sed -n 's/^--p2p-host=//p')}"
+P2P_PORT="${P2P_PORT:-$(_cmd | sed -n 's/^--p2p-port=//p')}"; P2P_PORT="${P2P_PORT:-30303}"
+RPC_PORT="${RPC_PORT:-$(docker inspect -f '{{with index .HostConfig.PortBindings "8545/tcp"}}{{(index . 0).HostPort}}{{end}}' "$C" 2>/dev/null)}"; RPC_PORT="${RPC_PORT:-8545}"
+PROJ="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$C" 2>/dev/null || true)"
+COMPOSE=(docker compose); [ -n "$PROJ" ] && COMPOSE=(docker compose -p "$PROJ")
 docker stop "$C" >/dev/null
 docker run --rm -v "$V":/d alpine sh -c 'rm -rf /d/database /d/caches'      # o nó "apaga" o histórico verdadeiro...
 
@@ -48,7 +55,7 @@ g=json.load(open(sys.argv[1])); g["alloc"]["000000000000000000000000000000000000
 json.dump(g,open(sys.argv[1],"w"),indent=2)
 PY
 fi
-export NO="$N" MEU_IP="$MEU_IP" "$VAR=$PWD/adulterado/no$N"
-docker compose -f "$ARQ" up -d --force-recreate --no-deps "$SERV" >/dev/null
+export NO="$N" MEU_IP="$MEU_IP" P2P_PORT="$P2P_PORT" RPC_PORT="$RPC_PORT" "$VAR=$PWD/adulterado/no$N"
+"${COMPOSE[@]}" -f "$ARQ" up -d --force-recreate --no-deps "$SERV" >/dev/null
 echo "nó $N reiniciado com o histórico REESCRITO (genesis alterado). Esperado: 0 pares, parado no bloco 0, demais nós seguem."
 echo "Conferir:  node verificar-nos.js <urls dos nós>     |     docker logs -f $C"

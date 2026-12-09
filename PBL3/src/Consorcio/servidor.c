@@ -364,59 +364,198 @@ void recalcularContadorTrechos(void) {
     pthread_mutex_unlock(&idMutex);
 }
 
-//função auxiliar para remover trechos que chegaram na data de partida
-int trechoExpirado(const char *data, const char *hora) {
-    struct tm trechoTm = {0};
-    int dia, mes, ano, horaInt, minuto;
+/*
+ * Verifica se todos os itinerários associados ao trecho
+ * foram encerrados definitivamente na blockchain.
+ *
+ * Status:
+ * 2 = CONCLUIDO
+ * 3 = CANCELADO
+ *
+ * Se houver erro na consulta ou algum itinerário ainda
+ * estiver RESERVADO, o trecho não será removido.
+ */
+static int trechoConfirmadoNaBlockchain(const char *trechoIdChain) {
+    if (!vjchain_habilitado() ||
+        trechoIdChain == NULL ||
+        strncmp(trechoIdChain, "0x", 2) != 0) {
+        return 0;
+    }
 
-    if (data == NULL || hora == NULL) return 0;
-    if (sscanf(data, "%d/%d/%d", &dia, &mes, &ano) != 3) return 0;
-    if (sscanf(hora, "%d:%d", &horaInt, &minuto) != 2) return 0;
+    cJSON *req = cJSON_CreateObject();
+    cJSON_AddStringToObject(req, "consulta", "trecho");
+    cJSON_AddStringToObject(req, "id", trechoIdChain);
 
-    trechoTm.tm_mday = dia;
-    trechoTm.tm_mon  = mes - 1;
-    trechoTm.tm_year = ano - 1900;
-    trechoTm.tm_hour = horaInt;
-    trechoTm.tm_min  = minuto;
-    trechoTm.tm_sec  = 0;
-    trechoTm.tm_isdst = -1;
+    cJSON *resposta = vjchain_consultar(req);
+    cJSON_Delete(req);
 
-    time_t tempoTrecho = mktime(&trechoTm);
-    if (tempoTrecho == (time_t)-1) return 0;
+    if (resposta == NULL ||
+        cJSON_GetObjectItemCaseSensitive(resposta, "erro") != NULL) {
+        cJSON_Delete(resposta);
+        return 0;
+    }
 
-    return tempoTrecho < time(NULL);
+    cJSON *itinerarios =
+        cJSON_GetObjectItemCaseSensitive(resposta, "itinerarios");
+
+    /* Sem itinerários, não existe confirmação para autorizar a remoção. */
+    if (!cJSON_IsArray(itinerarios) ||
+        cJSON_GetArraySize(itinerarios) == 0) {
+        cJSON_Delete(resposta);
+        return 0;
+    }
+
+    int todosConfirmados = 1;
+    cJSON *item;
+
+    cJSON_ArrayForEach(item, itinerarios) {
+        const char *rid = cJSON_GetStringValue(item);
+
+        if (rid == NULL) {
+            todosConfirmados = 0;
+            break;
+        }
+
+        int status = vjchain_status_itinerario(rid);
+
+        if (status != 2 && status != 3) {
+            todosConfirmados = 0;
+            break;
+        }
+    }
+
+    cJSON_Delete(resposta);
+    return todosConfirmados;
 }
 
-//função para remover/deletar arquivos de trechos que expiraram
+/* Usa a mesma conversão de fuso horário do cadastro on-chain. */
+static int calcularPartidaEpoch(
+    const char *data,
+    const char *hora,
+    unsigned long long *epoch
+);
+
+//função auxiliar para remover trechos que chegaram na data de partida
+int trechoExpirado(const char *data, const char *hora) {
+    unsigned long long partidaEpoch = 0;
+
+    if (!calcularPartidaEpoch(data, hora, &partidaEpoch)) {
+        return 0;
+    }
+
+    return partidaEpoch <= (unsigned long long)time(NULL);
+}
+
+// Remove trechos expirados somente após confirmação definitiva na blockchain.
 void limparTrechosExpirados(void) {
     int limiteId = lerLimiteIdTrechos();
 
     for (int i = 0; i < limiteId; i++) {
         pthread_mutex_t *mutexTrecho = obterMutexTrecho(i);
-        if (mutexTrecho == NULL) continue;
 
+        if (mutexTrecho == NULL) {
+            continue;
+        }
+
+        int expirado = 0;
         int removido = 0;
-        pthread_mutex_lock(mutexTrecho);
-        cJSON *trecho = lerTrechoNoLock(i);
-        if (trecho != NULL) {
-            char *data = cJSON_GetStringValue(cJSON_GetObjectItem(trecho, "data"));
-            char *hora = cJSON_GetStringValue(cJSON_GetObjectItem(trecho, "hora"));
+        char tidChain[67] = {0};
 
-            if (trechoExpirado(data, hora)) {
+        /*
+         * Primeiro, consulta o arquivo local e copia os dados.
+         * Não fazemos chamadas RPC enquanto seguramos o mutex.
+         */
+        pthread_mutex_lock(mutexTrecho);
+
+        cJSON *trecho = lerTrechoNoLock(i);
+
+        if (trecho != NULL) {
+            const char *data =
+                cJSON_GetStringValue(
+                    cJSON_GetObjectItemCaseSensitive(trecho, "data")
+                );
+
+            const char *hora =
+                cJSON_GetStringValue(
+                    cJSON_GetObjectItemCaseSensitive(trecho, "hora")
+                );
+
+            const char *tid =
+                cJSON_GetStringValue(
+                    cJSON_GetObjectItemCaseSensitive(trecho, "trechoIdChain")
+                );
+
+            expirado = trechoExpirado(data, hora);
+
+            if (tid != NULL) {
+                snprintf(tidChain, sizeof(tidChain), "%s", tid);
+            }
+
+            cJSON_Delete(trecho);
+        }
+
+        pthread_mutex_unlock(mutexTrecho);
+
+        /*
+         * Só continua se o horário passou e existe ID registrado
+         * na blockchain com todos os itinerários encerrados.
+         */
+        if (!expirado ||
+            tidChain[0] == '\0' ||
+            !trechoConfirmadoNaBlockchain(tidChain)) {
+            continue;
+        }
+
+        /*
+         * Consulta novamente o arquivo para garantir que ele
+         * não foi alterado durante a consulta à blockchain.
+         */
+        pthread_mutex_lock(mutexTrecho);
+
+        trecho = lerTrechoNoLock(i);
+
+        if (trecho != NULL) {
+            const char *tidAtual =
+                cJSON_GetStringValue(
+                    cJSON_GetObjectItemCaseSensitive(trecho, "trechoIdChain")
+                );
+
+            const char *dataAtual =
+                cJSON_GetStringValue(
+                    cJSON_GetObjectItemCaseSensitive(trecho, "data")
+                );
+
+            const char *horaAtual =
+                cJSON_GetStringValue(
+                    cJSON_GetObjectItemCaseSensitive(trecho, "hora")
+                );
+
+            if (tidAtual != NULL &&
+                strcasecmp(tidAtual, tidChain) == 0 &&
+                trechoExpirado(dataAtual, horaAtual)) {
+
                 char caminhoArquivo[128];
                 caminhoTrecho(i, caminhoArquivo, sizeof(caminhoArquivo));
+
                 if (remove(caminhoArquivo) == 0) {
                     removido = 1;
                 }
             }
+
             cJSON_Delete(trecho);
         }
+
         pthread_mutex_unlock(mutexTrecho);
 
-        //o contador é ajustado fora do mutex do trecho para nunca travar dois mutexes ao mesmo tempo
+        // Atualiza o contador depois de liberar o mutex do trecho.
         if (removido) {
             ajustarContadorTrechos(-1);
-            log_mensagem(LOG_INFO, "Trecho ID %d expirado e removido", i);
+
+            log_mensagem(
+                LOG_INFO,
+                "Trecho ID %d removido após confirmação definitiva na blockchain",
+                i
+            );
         }
     }
 }

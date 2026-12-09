@@ -1,10 +1,18 @@
-# UM nó validador Besu (QBFT) por computador do laboratório.
+# UM nó validador Besu (QBFT) por contêiner. Normalmente use o script ./subir-no.sh, que chama este arquivo com as
+# variáveis e o nome de projeto certos para cada nó.
 #
 #   cd besu-rede
-#   ./gerar-rede.sh 192.168.0.11 192.168.0.12 192.168.0.13 192.168.0.14     # 1x, em qualquer máquina; copie a pasta para todas
-#   NO=1 MEU_IP=192.168.0.11 docker compose -f docker-compose.no.yml up -d   # na máquina 1 (NO=2 na máquina 2, ...)
+#   ./gerar-rede.sh 192.168.0.11 192.168.0.12 192.168.0.13        # 1x em CADA computador (o nó 4 fica no IP do PC3, porta 30304)
+#   ./subir-no.sh 1   192.168.0.11                                  # PC1
+#   ./subir-no.sh 2   192.168.0.12                                  # PC2
+#   ./subir-no.sh 3,4 192.168.0.13                                  # PC3: nó 3 (30303/8545) e nó 4 (30304/8546)
 #
-# Portas: 30303/tcp+udp (P2P entre validadores) e 8545/tcp (JSON-RPC, usado pela empresa e pelo auditor).
+# Equivalente manual (um nó):  NO=4 MEU_IP=192.168.0.13 P2P_PORT=30304 RPC_PORT=8546 docker compose -p besu-no4 -f docker-compose.no.yml up -d
+# Variáveis: NO (1..4), MEU_IP (IP deste computador), P2P_PORT (padrão 30303), RPC_PORT (padrão 8545, porta no HOST).
+# Dois nós no mesmo computador precisam de portas diferentes e de OUTRO nome de projeto (-p), senão o compose confunde o
+# segundo com o primeiro e o recria.
+#
+# Portas liberadas: P2P_PORT tcp+udp (entre validadores) e RPC_PORT tcp (JSON-RPC: empresa e auditor).
 # Derrubar/religar o nó (cenário da arguição):  docker stop besu-no$NO   /   docker start besu-no$NO
 services:
   besu:
@@ -15,10 +23,11 @@ services:
     command:
       - --config-file=/config/config.toml
       - --p2p-host=${MEU_IP:?defina MEU_IP (IP deste computador na rede do laboratório)}
+      - --p2p-port=${P2P_PORT:-30303}      # deve ser a porta do enode deste nó no gerar-rede.sh
     ports:
-      - "30303:30303/tcp"
-      - "30303:30303/udp"
-      - "8545:8545/tcp"
+      - "${P2P_PORT:-30303}:${P2P_PORT:-30303}/tcp"
+      - "${P2P_PORT:-30303}:${P2P_PORT:-30303}/udp"
+      - "${RPC_PORT:-8545}:8545/tcp"
     volumes:
       - ${CONFIG_DIR:-./config}:/config:ro      # CONFIG_DIR só é usado por adulterar-no.sh (genesis alterado)
       - ./nos/no${NO}:/opt/besu/keys:ro
