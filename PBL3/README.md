@@ -96,7 +96,7 @@ BFT que parte do PBFT [2] e do IBFT [3][4]. Com 4
 | `config/genesis.json` | O **bloco 0**: `chainId` 1337, consenso QBFT (bloco a cada 5 s, tempo de rodada 10 s), os 4 validadores (campo `extraData`) e as contas de laboratório. Mudar qualquer byte muda o hash do bloco 0 e a rede passa a ser **outra** (é a base da demonstração de adulteração, seção 3) |
 | `config/config.toml` | Gás zero, rede permissionada, portas e as APIs JSON-RPC habilitadas (`ETH`, `NET`, `WEB3`, `QBFT`, `ADMIN`, `TXPOOL`) |
 | `nos/noN/nodekey` e `nodekey.pub` | Identidade e chave de assinatura do validador N |
-| `config/permissions_config.toml` e `static-nodes.json` | Lista de enodes autorizados e pares fixos, gerados por `gerar-rede.sh` com os IPs dos 4 computadores |
+| `config/permissions_config.toml` e `static-nodes.json` | Lista de enodes autorizados e pares fixos, gerados por `gerar-rede.sh` com o endereço (IP ou `IP:porta`) de cada um dos 4 nós |
 | Volume `besu-data-noN` | O banco local do ledger daquele nó (cada nó guarda uma **cópia completa**) |
 
 **O que o Besu fornece e o que é do projeto.** O Besu entrega a rede, o consenso, a ordem e a persistência dos blocos. As
@@ -119,14 +119,14 @@ ordem em todos os nós.
         QBFT: 4 validadores · rede PERMISSIONADA (allowlist de enodes) · chainId 1337
 ```
 
-* **Nós da rede:** 4 validadores Besu, um por computador. Os nós 1, 2 e 3 são operados pelas empresas 1, 2 e 3. O nó 4 é
-  operado por um **participante independente das empresas** (no laboratório, o computador do auditor do consórcio:
-  sem servidor de empresa e sem carteira de governança). Ele existe por dois motivos: com 4 validadores a rede tolera
-  **1** falha (seção 2; com só 3 não toleraria nenhuma) e há sempre uma cópia do ledger que nenhuma empresa controla.
-  Limite honesto de confiança: forjar um bloco exige **3 de 4** assinaturas, então duas empresas conluiadas não
-  conseguem sozinhas; três validadores conluiados conseguiriam produzir uma cadeia alternativa, e o que impede que ela
-  passe despercebida é a finalidade imediata do QBFT (nenhum nó honesto desfaz blocos) somada à comparação de hashes
-  (`verificar-nos.js`) com o nó independente.
+* **Nós da rede:** 4 validadores Besu em **3 computadores**. Os nós 1, 2 e 3 são operados pelas empresas 1, 2 e 3 (um em
+  cada computador). O nó 4 é um validador **puro**, sem servidor de empresa e sem carteira de governança, e roda no
+  **computador 3**, ao lado do nó 3 (seção 12.4). Ele existe porque, com 4 validadores, a rede tolera **1** falha (seção 2;
+  com só 3 não toleraria nenhuma). Limite honesto de confiança: forjar um bloco exige **3 de 4** assinaturas, e como o
+  computador 3 hospeda dois validadores, a empresa 3 somada a **uma** outra já chega a 3 (nesta topologia, 2 empresas
+  conluiadas bastariam, e não 3). O que impede que uma cadeia alternativa passe despercebida é a finalidade imediata do
+  QBFT (nenhum nó honesto desfaz blocos) somada à comparação de hashes (`verificar-nos.js`). Com um 4º computador
+  independente esse limite desaparece (observação ao fim da seção 12.4).
 * **Como as empresas se integram:** cada servidor C fala JSON-RPC **com o Besu do próprio computador**
   (`BESU_RPC_URL`). Ele (a) informa ao cliente o `chainId`, o nonce e os endereços dos contratos, (b) repassa a
   transação **já assinada** pelo usuário, (c) consulta o estado (`eth_call`) e (d) só aciona funções que **qualquer
@@ -156,7 +156,9 @@ Contratos (`contracts/`):
   assinaturas de **2f+1** validadores, então **a ordem das transações é a do bloco confirmado** e a **finalidade é
   imediata** (não existe bifurcação a desfazer).
 * **Quantos nós podem falhar:** com n = 4 validadores, f = ⌊(n−1)/3⌋ = **1**. Com 3 de 4 ativos a rede continua
-  produzindo blocos; com 2 de 4 ela **para** (prefere segurança a disponibilidade: nunca confirma sem quórum).
+  produzindo blocos; com 2 de 4 ela **para** (prefere segurança a disponibilidade: nunca confirma sem quórum). A
+  tolerância é de **1 validador**, não de 1 computador: se dois validadores dividem uma máquina (seção 12.4), a queda
+  dessa máquina derruba os dois e a rede para.
 * **Nó que volta:** ao religar, o Besu sincroniza os blocos que perdeu a partir dos pares e volta a validar. Se o
   histórico dele foi adulterado, ele é descartado e ressincronizado do zero (`besu-rede/recuperar-no.sh`). Depois de
   perder o quórum (2 nós parados) o QBFT pode levar alguns segundos extras para retomar a produção de blocos
@@ -312,7 +314,7 @@ com arquivos Docker Compose diferentes:
 
 | Componente | **Máquinas distintas** (apresentação, LARSID/LADICA) | **Mesma máquina** (ensaio e testes) |
 |---|---|---|
-| Nó Besu | `besu-rede/docker-compose.no.yml`: **um por computador** (`NO=N MEU_IP=<ip>`); RPC em `:8545` | `besu-rede/docker-compose.local.yml`: os 4 num só computador, IPs internos `172.30.0.11–14`; RPC no host em `:8541`–`:8544` |
+| Nó Besu | `besu-rede/docker-compose.no.yml`: **um por computador** (`NO=N MEU_IP=<ip>`); RPC em `:8545` (no PC3 sobem os nós 3 e 4: `./subir-no.sh 3,4 <ip>`) | `besu-rede/docker-compose.local.yml`: os 4 num só computador, IPs internos `172.30.0.11–14`; RPC no host em `:8541`–`:8544` |
 | Servidor da empresa | `docker-compose.empresa.yml`: **um por computador** (`EMPRESA_ID`, `PEERS`); portas `65432` (clientes) e `8080` (entre empresas) | `docker-compose.yml`: as 3 empresas num computador; portas do host `65431–65433` e `8081–8083` |
 | Clientes | `docker compose run --rm cliente` / `motorista`, informando o **IP do computador da sua empresa** | idem, informando o **nome** `empresa1`, `empresa2` ou `empresa3` |
 | Endereço do nó Besu visto pelo servidor | `BESU_RPC_URL=http://host.docker.internal:8545` (o nó é do mesmo computador) | `BESU_RPC_URL=http://host.docker.internal:8541` (o nó 1 publicado no host) |
@@ -320,7 +322,7 @@ com arquivos Docker Compose diferentes:
 | Adulterar um nó | `./adulterar-no.sh N` e `./recuperar-no.sh N` (seção 3) | `COMPOSE_ARQ=docker-compose.local.yml ./adulterar-no.sh N` (e o mesmo prefixo em `recuperar-no.sh`) |
 
 > **Atenção:** `gerar-rede.sh` **sobrescreve** `besu-rede/config/static-nodes.json` e `permissions_config.toml`. Ao
-> passar do ensaio (IPs `172.30.0.x`) para o laboratório (IPs reais), rode-o de novo com os IPs certos e apague os volumes
+> passar do ensaio (IPs `172.30.0.x`) para os testes (IPs reais), rode-o de novo com os IPs certos e apague os volumes
 > antigos (`docker compose -f <arquivo> down -v`). Os dois arranjos usam os mesmos nomes de volume e de contêiner
 > (`besu-noN`, `besu-data-noN`), então **não suba os dois ao mesmo tempo no mesmo computador**.
 
@@ -336,41 +338,53 @@ com arquivos Docker Compose diferentes:
   `npm install && npm run compile`.
 * Só para o modo sem Docker (12.5): `make`, `gcc`, `libmicrohttpd-dev libcurl4-openssl-dev libssl-dev` (`make deps` no Ubuntu).
 
-As chaves abaixo são as **contas públicas do `genesis.json`** (rede de laboratório; **nunca** use fora dele). Para não
-repetir, os dois modos usam estas variáveis:
+**Chaves de laboratório (opcionais).** O deploy (A2/B4) e a emissão de VJT (A5/B7) usam as **contas públicas do
+`genesis.json`**. Na rede de laboratório (chainId **1337**) os scripts as aplicam **sozinhos** (imprimem um `AVISO` no
+stderr), então não é preciso exportar nada. Em **qualquer outra rede** (por exemplo, um `hardhat node`, chainId 31337) os
+scripts se recusam a usá-las e exigem que você defina `DEPLOYER_PRIVATE_KEY` e `SIGNER_KEYS`. Se preferir defini-las
+explicitamente (elas têm prioridade), valem só para o terminal atual:
 
 ```bash
 export DEPLOYER_PRIVATE_KEY=0x8f2a55949038a9610f50fb23b5883af3b4ecb3c3bb792cbcefbd1542c692be63
 export SIGNER_KEYS=0x8f2a55949038a9610f50fb23b5883af3b4ecb3c3bb792cbcefbd1542c692be63,0xc87509a1c067bbde78beb793e6fa76530b6382a4c0241e5e4a9ec0a0f44dc0d3,0xae6ae8e5ccbfb04590405997ee2d52d2b330726137b875053c36d94e974d162f
 ```
+Essas chaves são **públicas**: nunca as use fora do laboratório.
 
 ### 12.2 Qual modo usar?
 
 | Quero… | Use |
 |---|---|
 | Testar tudo no meu computador | **Modo A: mesma máquina** (12.3) |
-| Testar com 4 computadores | **Modo B: máquinas distintas** (12.4) |
+| Testar com 3 computadores (o nó 4 no PC3) | **Modo B: máquinas distintas** (12.4) |
 | Só rodar os testes automatizados | **Modo C: sem Docker** (12.5) |
 
-### 12.3 Modo A: tudo na mesma máquina
+### 12.3 Modo A: tudo na mesma máquina (ensaio)
 
 **A1. Rede Besu com 4 validadores** (um computador, 4 contêineres):
 ```bash
 cd besu-rede
 ./gerar-rede.sh 172.30.0.11 172.30.0.12 172.30.0.13 172.30.0.14
 docker compose -f docker-compose.local.yml up -d
-node verificar-nos.js --progresso 2 http://127.0.0.1:8541 http://127.0.0.1:8542 http://127.0.0.1:8543 http://127.0.0.1:8544
+# o Besu leva de 20 a 40 s para abrir a porta de RPC: o laço abaixo repete a verificação até a rede responder (máx. ~2 min)
+for i in $(seq 1 24); do
+  node verificar-nos.js --progresso 2 http://127.0.0.1:8541 http://127.0.0.1:8542 http://127.0.0.1:8543 http://127.0.0.1:8544 && break
+  echo ">>> aguardando os nós subirem ($i/24)..."; sleep 5
+done
 cd ..
 ```
-Esperado: 4 nós com `validadores=4`, `OK: 4 nós ativos concordam em todos os blocos` e `OK: altura X -> Y`. Se aparecer `FALHA`
-nos primeiros 30 s, os nós ainda estão subindo: repita o último comando.
+Esperado, na última repetição: 4 nós com `validadores=4`, `OK: 4 nós ativos concordam em todos os blocos` e
+`OK: altura X -> Y`. É normal ver `INATIVO (fetch failed)` nas primeiras repetições: os contêineres já foram criados, mas o
+Besu ainda não está escutando. Se continuar `INATIVO` depois de 2 minutos, veja `docker ps` (os 4 `besu-noN` devem estar
+`Up`) e `docker logs besu-no1 --tail 30`.
 
 **A2. Contratos** (uma vez; `deploy.env` guarda os endereços):
 ```bash
 npm install && npm run compile
 export RPC_URL=http://127.0.0.1:8541
-node contracts-test/deploy_dev.js | tee deploy.env
+node contracts-test/deploy_dev.js | tee deploy.env      # leva ~30 s (blocos de 5 s); termina imprimindo os endereços dos contratos
 ```
+Se o comando falhar, apague o `deploy.env` (o `tee` o cria vazio) e leia a mensagem: ela diz se o nó RPC está fora do ar
+ou se o `chainId` não é 1337 (nesse caso, exporte as chaves da seção 12.1).
 Opcional, **pagamento à empresa** (seção 5): acrescente
 `EMPRESAS_CARTEIRAS="1=0x<carteira empresa 1>,2=0x<...>,3=0x<...>"` antes de `node contracts-test/deploy_dev.js`.
 
@@ -390,10 +404,12 @@ docker compose run --rm motorista    # motorista;  quando pedir o servidor, info
 No primeiro login a carteira é criada e protegida por senha (fica no volume `cliente-carteiras`/`motorista-carteiras`).
 Para ver o endereço dela: menu **Ledger → 1 (Meu saldo VJT)**; a linha mostra `(carteira 0x…)`.
 
-**A5. Dar saldo ao passageiro** (emissão 2-de-3 pelo multisig, **depois** de ele criar a carteira; use o terminal
-onde carregou o `deploy.env`):
+**A5. Dar saldo ao passageiro** (emissão 2-de-3 pelo multisig, **depois** de ele criar a carteira). Precisa dos endereços
+do `deploy.env` no ambiente deste terminal (as chaves de laboratório são automáticas, seção 12.1):
 ```bash
-node scripts/emitir.js 0x<carteira do passageiro> 500
+set -a; . ./deploy.env; set +a
+export RPC_URL=http://127.0.0.1:8541
+node scripts/emitir.js 0x<carteira do passageiro> 500      # leva ~15 s
 ```
 
 **A6. Conferir e auditar** (qualquer terminal com o `deploy.env` carregado):
@@ -403,7 +419,7 @@ node scripts/auditar.js saldo 0x<carteira>
 node scripts/auditar.js verificar
 ```
 
-**A7. Provocar falhas**:
+**A7. Provocar falhas** (o que o tutor pede na arguição):
 ```bash
 docker stop besu-no4 && docker start besu-no4          # um validador cai e volta
 docker kill empresa2 && docker start empresa2           # uma empresa cai e volta
@@ -418,45 +434,54 @@ docker compose down -v
 docker compose -f besu-rede/docker-compose.local.yml down -v
 ```
 
-### 12.4 Modo B: máquinas distintas
+### 12.4 Modo B: máquinas distintas (laboratório)
 
-**B0. Planejamento.** Exemplo com 4 computadores (use os IPs reais, `hostname -I`, no lugar de `192.168.0.11–14`):
+**B0. Planejamento.** São **3 computadores**, e o **4º validador roda no PC3**, ao lado do nó 3. O nó 4 só valida:
+não tem servidor de empresa nem carteira de governança. Use os IPs reais (`hostname -I`) no lugar de `192.168.0.11–13`:
 
-| Computador | IP | O que roda |
-|---|---|---|
-| PC1 | 192.168.0.11 | Besu **nó 1** + servidor da **Empresa 1** + clientes |
-| PC2 | 192.168.0.12 | Besu **nó 2** + servidor da **Empresa 2** |
-| PC3 | 192.168.0.13 | Besu **nó 3** + servidor da **Empresa 3** |
-| PC4 | 192.168.0.14 | Besu **nó 4** (validador independente, auditor; sem empresa) |
+| Computador | IP | Nós Besu | Servidor |
+|---|---|---|---|
+| PC1 | 192.168.0.11 | nó 1 (P2P `30303`, RPC `8545`) | Empresa 1 |
+| PC2 | 192.168.0.12 | nó 2 (P2P `30303`, RPC `8545`) | Empresa 2 |
+| PC3 | 192.168.0.13 | nó 3 (P2P `30303`, RPC `8545`) **e** nó 4 (P2P **`30304`**, RPC **`8546`**) | Empresa 3 |
 
-Portas que precisam estar liberadas entre os computadores: **30303 (tcp e udp)** entre os 4 (P2P dos validadores),
-**8545/tcp** (JSON-RPC; usada pela empresa do mesmo computador e por quem audita) e, nos PCs 1–3, **8080/tcp** (API REST
-entre empresas) e **65432/tcp** (clientes). Confirme antes que os computadores se enxergam (`ping 192.168.0.12`).
+Portas que precisam estar liberadas entre os computadores: **30303 (tcp e udp)** entre os 3 e, no PC3, também **30304
+(tcp e udp)** (P2P dos validadores); **8545/tcp** nos três PCs e **8546/tcp** no PC3 (JSON-RPC, usado pela empresa do
+mesmo computador e por quem audita); e **8080/tcp** (API REST entre empresas) e **65432/tcp** (clientes) nos três.
+Confirme antes que os computadores se enxergam (`ping 192.168.0.12`). *(Com um 4º computador, veja a observação ao fim
+desta seção.)*
 
-**B1. Gerar a configuração da rede: em CADA computador**, com **os mesmos IPs na mesma ordem** (nó 1, 2, 3, 4):
+**B1. Gerar a configuração da rede: em CADA um dos 3 computadores**, com **os mesmos IPs na mesma ordem** (PC1, PC2, PC3):
 ```bash
 cd besu-rede
-./gerar-rede.sh 192.168.0.11 192.168.0.12 192.168.0.13 192.168.0.14
+./gerar-rede.sh 192.168.0.11 192.168.0.12 192.168.0.13
 ```
-Os arquivos gerados (`static-nodes.json`, `permissions_config.toml`) não são versionados; por isso o comando precisa
-rodar em todos. IP trocado ou fora de ordem faz o nó ser recusado pelos demais (fica com 0 pares).
+Com 3 IPs, o nó 4 é colocado no IP do PC3, na porta P2P `30304`. Os arquivos gerados (`static-nodes.json`,
+`permissions_config.toml`) não são versionados; por isso o comando precisa rodar em todos. IP trocado ou fora de ordem
+faz o nó ser recusado pelos demais (fica com 0 pares).
 
-**B2. Subir o nó Besu: no computador N**, com o IP **dele**:
+**B2. Subir os nós Besu: em cada computador**, com o IP **dele** (um único comando; o PC3 sobe os dois nós):
 ```bash
-NO=1 MEU_IP=192.168.0.11 docker compose -f docker-compose.no.yml up -d       # PC1 (NO=2 e .12 no PC2; NO=3 e .13 no PC3; NO=4 e .14 no PC4)
+cd besu-rede
+./subir-no.sh 1   192.168.0.11      # PC1: nó 1
+./subir-no.sh 2   192.168.0.12      # PC2: nó 2
+./subir-no.sh 3,4 192.168.0.13      # PC3: nó 3 (30303/8545) e nó 4 (30304/8546)
 ```
+O script dá a cada nó o seu projeto Compose (`-p besu-noN`) e as portas certas; sem isso o compose confundiria o nó 4
+com o nó 3 e o recriaria.
 
-**B3. Verificar a rede** (de qualquer computador; depois de os 4 estarem no ar):
+**B3. Verificar a rede** (de qualquer computador; depois de os 4 nós estarem no ar): são 4 URLs, duas delas no PC3.
 ```bash
-node verificar-nos.js --progresso 2 http://192.168.0.11:8545 http://192.168.0.12:8545 http://192.168.0.13:8545 http://192.168.0.14:8545
+node verificar-nos.js --progresso 2 http://192.168.0.11:8545 http://192.168.0.12:8545 http://192.168.0.13:8545 http://192.168.0.13:8546
 ```
 Esperado: 4 nós, `pares=3` em cada um, `OK … concordam em todos os blocos` e `OK: altura X -> Y`.
-**Não avance enquanto isto não passar**: o resto depende da rede.
+Se aparecer `INATIVO`, espere 30 s e repita (o Besu demora para abrir a porta). **Não avance enquanto isto não passar**:
+o resto depende da rede.
 
 **B4. Contratos: uma vez, em um computador** (por exemplo, o PC1), com `npm install && npm run compile` já feitos:
 ```bash
 export RPC_URL=http://192.168.0.11:8545
-node contracts-test/deploy_dev.js | tee deploy.env
+node contracts-test/deploy_dev.js | tee deploy.env      # leva ~30 s; se falhar, apague o deploy.env e leia a mensagem de erro
 ```
 Depois **copie o `deploy.env` para os PCs 2 e 3** (`scp deploy.env usuario@192.168.0.12:<pasta do projeto>/`, ou pen drive).
 Ele traz os endereços dos contratos; um `deploy.env` de um deploy anterior **não serve** (contratos antigos). Para o
@@ -480,27 +505,27 @@ docker compose run --rm motorista    # motorista;  servidor: o IP da empresa del
 ```
 No primeiro login a carteira é criada (menu **Ledger → 1** mostra `(carteira 0x…)`).
 
-**B7. Dar saldo ao passageiro** (de qualquer computador com Node, o `deploy.env` carregado e `SIGNER_KEYS` exportada):
+**B7. Dar saldo ao passageiro** (de qualquer computador com Node que tenha o `deploy.env`):
 ```bash
+set -a; . ./deploy.env; set +a
 export RPC_URL=http://192.168.0.11:8545
-node scripts/emitir.js 0x<carteira do passageiro> 500
+node scripts/emitir.js 0x<carteira do passageiro> 500      # leva ~15 s
 ```
 
 **B8. Provocar falhas** (cada comando no computador indicado):
 ```bash
-# PC4: um validador cai e volta (a rede segue com 3 de 4)
+# PC3: um validador cai e volta (a rede segue com 3 de 4); vale para o nó 3 ou o 4
 docker stop besu-no4;  docker start besu-no4
 # PC2: a empresa 2 cai e volta (recupera-se sozinha)
 docker kill empresa2;  docker start empresa2
-# PC2: o nó 2 reescreve o próprio histórico e depois é reintegrado
+# PC2: o nó 2 reescreve o próprio histórico e depois é reintegrado (no PC3, use 3 ou 4 no lugar de 2)
 (cd besu-rede && ./adulterar-no.sh 2)      # ... e depois:  (cd besu-rede && ./recuperar-no.sh 2)
 # de qualquer PC: provar o que a rede fez
-node besu-rede/verificar-nos.js http://192.168.0.11:8545 http://192.168.0.12:8545 http://192.168.0.13:8545 http://192.168.0.14:8545
+node besu-rede/verificar-nos.js http://192.168.0.11:8545 http://192.168.0.12:8545 http://192.168.0.13:8545 http://192.168.0.13:8546
 ```
-
-**B9. Checklist** (1) `verificar-nos.js` com os 4 nós `OK`; (2) `deploy.env` **do deploy
-atual** nos PCs 1–3; (3) `docker logs empresaN` mostra `Integracao Besu ativa`; (4) passageiro com saldo
-(`auditar.js saldo`); (5) tente fazer uma reserva completa e uma queda de nó; (6) firewall liberado nas portas acima.
+Para mostrar a tolerância a falhas, derrube **um contêiner** (`docker stop besu-no4`). Como o PC3 hospeda **dois**
+validadores, desligar o **computador** inteiro derruba os dois e a rede para (sem quórum): é o comportamento correto do QBFT
+e consequência dessa topologia, não uma falha do sistema.
 
 ### 12.5 Modo C: sem Docker (desenvolvimento e testes automatizados)
 
@@ -517,11 +542,14 @@ npm run test:rede             # Besu real em Docker (independente do hardhat nod
 
 | Sintoma | Causa provável | O que fazer |
 |---|---|---|
-| `verificar-nos.js` mostra `pares=0` em todos os nós | Firewall na porta 30303, ou IPs diferentes/fora de ordem no `gerar-rede.sh` | Liberar a porta; rodar `gerar-rede.sh` com os mesmos IPs em todos; `docker compose -f docker-compose.no.yml down -v` e subir de novo |
+| `verificar-nos.js` mostra `pares=0` em todos os nós | Firewall na porta 30303, ou IPs diferentes/fora de ordem no `gerar-rede.sh` | Liberar a porta; rodar `gerar-rede.sh` com os mesmos IPs em todos; `docker compose -p besu-noN -f docker-compose.no.yml down -v` e subir de novo |
 | Só **um** nó com `pares=0` | O `gerar-rede.sh` daquele computador usou IPs diferentes (ou o nó foi adulterado) | Repetir o B1 nele; se foi a adulteração, `./recuperar-no.sh N` |
 | `port is already allocated` / `EADDRINUSE` na 8545 | Outro serviço na porta (outro Besu, `hardhat node`) | `ss -ltnp \| grep 8545`; pare o outro serviço |
 | Empresa sem a linha `Integracao Besu ativa` | `deploy.env` não carregado, ou `BESU_RPC_URL` errada | Refazer `set -a; . ./deploy.env; set +a` e o `export`; subir a empresa de novo |
 | Cliente: `O SERVIDOR ESTA OFFLINE` | IP/nome errado, porta 65432 bloqueada, empresa fora do ar | Conferir o IP (modo B) ou `empresaN` (modo A); `docker ps`; firewall |
+| `Defina DEPLOYER_PRIVATE_KEY e SIGNER_KEYS: … chainId 31337` no deploy | `RPC_URL` aponta para outra rede (ex.: `hardhat node`), onde as chaves de laboratório não são aplicadas sozinhas | Apontar `RPC_URL` para o Besu (1337) ou exportar as chaves (12.1); apague o `deploy.env` vazio antes |
+| `Não consegui falar com o nó RPC` no deploy/emissão | Besu fora do ar, ainda subindo ou `RPC_URL` errada | Rodar o laço do A1/B3 até a rede responder |
+| Só um dos dois nós do mesmo computador sobe (o outro some) | O 2º `docker compose up` foi feito **sem** `-p besu-noN` e substituiu o 1º | Subir com `./subir-no.sh` (ele usa um `-p` por nó) |
 | Reserva recusada | Passageiro sem VJT | `node scripts/emitir.js 0x<carteira> 500` |
 | Tudo falha depois de mexer nos contratos | `deploy.env` antigo | `npm run compile`, novo deploy e novo `deploy.env` em todos os PCs |
 | Nada funciona depois de trocar de modo (A ↔ B) | Volumes e `static-nodes.json` do arranjo anterior | `docker compose … down -v` nos dois arquivos e refazer o B1 (ou A1) |
@@ -538,8 +566,10 @@ npm run test:rede             # Besu real em Docker (independente do hardhat nod
   C roda no modo direto; o modo empresa é validado pelos testes de contrato e por um teste de fumaça do fluxo em C
   (os cenários só divergem nas asserções de saldo do motorista).
 * **Reputação e várias carteiras:** a média por avaliador distinto não impede quem controla várias carteiras (ver seção 7).
-* **Nó 4:** é independente das empresas, mas continua sendo um validador; três validadores conluiados poderiam produzir
-  uma cadeia alternativa (seção 1).
+* **Nó 4 no computador 3:** o nó 4 só valida, mas divide o computador com o nó 3. Consequências: (a) desligar o PC3
+  derruba 2 validadores e a rede para (QBFT sem quórum); derrubar um **contêiner** não; (b) 2 empresas conluiadas (a 3 e
+  mais uma) alcançam as 3 assinaturas necessárias para forjar blocos, em vez de 3; (c) não há validador fora do controle
+  das empresas. Um 4º computador independente elimina os três pontos (seção 12.4).
 * A identidade é a **carteira** (sem KYC); chave privada perdida não é recuperável.
 * O contrato prova **quem** registrou uma denúncia/ausência e **quando**, não que ela seja verdadeira.
 * Chaves de nó e contas do `genesis.json` são **de laboratório** e públicas; numa implantação real, cada empresa gera a

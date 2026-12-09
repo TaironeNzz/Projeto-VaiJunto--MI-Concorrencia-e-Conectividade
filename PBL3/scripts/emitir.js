@@ -6,7 +6,7 @@
  *
  *   RPC_URL=http://127.0.0.1:8541 \
  *   VAIJUNTO_TOKEN_ADDRESS=0x.. VAIJUNTO_GOVERNANCE_ADDRESS=0x.. \      # (saem no deploy.env)
- *   SIGNER_KEYS=0xchave1,0xchave2,0xchave3 \                            # chaves dos signatários (laboratório: ver README)
+ *   [SIGNER_KEYS=0xchave1,0xchave2,0xchave3] \                          # opcional na rede 1337 (usa as chaves públicas do laboratório)
  *   node scripts/emitir.js 0x<carteira> <quantidade em VJT>
  *
  * Exemplo:  node scripts/emitir.js 0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65 500
@@ -16,6 +16,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { ethers } = require("ethers");
+const { aplicarPadraoLab } = require("./chaves-lab");
 
 const RPC = process.env.RPC_URL || process.env.BESU_RPC_URL || "http://127.0.0.1:8545";
 function abi(nome) {
@@ -30,12 +31,13 @@ async function main() {
     console.error("Uso: node scripts/emitir.js 0x<carteira> <quantidade em VJT>");
     process.exit(1);
   }
+  const provider = new ethers.JsonRpcProvider(RPC, undefined, { cacheTimeout: -1 });
+  await aplicarPadraoLab(provider);   // sem SIGNER_KEYS: usa as chaves públicas de laboratório, só se a rede for a 1337
   const tokenAddr = process.env.VAIJUNTO_TOKEN_ADDRESS, govAddr = process.env.VAIJUNTO_GOVERNANCE_ADDRESS;
   const chaves = (process.env.SIGNER_KEYS || "").split(",").map((k) => k.trim()).filter(Boolean);
   if (!tokenAddr || !govAddr || chaves.length < 2) {
     throw new Error("Defina VAIJUNTO_TOKEN_ADDRESS, VAIJUNTO_GOVERNANCE_ADDRESS (deploy.env) e SIGNER_KEYS (ao menos 2 chaves)");
   }
-  const provider = new ethers.JsonRpcProvider(RPC, undefined, { cacheTimeout: -1 });
   const [s1, s2] = chaves.slice(0, 2).map((k) => new ethers.Wallet(k, provider));
   const token = new ethers.Contract(tokenAddr, abi("VaiJuntoToken"), provider);
   const gov = new ethers.Contract(govAddr, abi("ConsortiumMultisig"), provider);
