@@ -470,6 +470,11 @@ cd besu-rede
 O script dá a cada nó o seu projeto Compose (`-p besu-noN`) e as portas certas; sem isso o compose confundiria o nó 4
 com o nó 3 e o recriaria.
 
+Caso tenha o acesso negado ao tentar subir o nó, utilize o comando abaixo antes de subir os nós:
+```bash
+chmod +x subir-no.sh  #Execute em cada computador que tenha a permissão negada
+```
+
 **B3. Verificar a rede** (de qualquer computador; depois de os 4 nós estarem no ar): são 4 URLs, duas delas no PC3.
 ```bash
 node verificar-nos.js --progresso 2 http://192.168.0.11:8545 http://192.168.0.12:8545 http://192.168.0.13:8545 http://192.168.0.13:8546
