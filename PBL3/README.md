@@ -340,7 +340,7 @@ npm run test:rede   # Não precisa do hardhat node, mas a porta 8545 não pode s
 Cada **nó Besu** e cada **servidor de empresa** roda em um contêiner Docker. O mesmo código roda em dois arranjos,
 com arquivos Docker Compose diferentes:
 
-| Componente | **Máquinas distintas** (apresentação, LARSID/LADICA) | **Mesma máquina** (ensaio e testes) |
+| Componente | **Máquinas distintas**| **Mesma máquina** (ensaio e testes) |
 |---|---|---|
 | Nó Besu | `besu-rede/docker-compose.no.yml`: **um por computador** (`NO=N MEU_IP=<ip>`); RPC em `:8545` (no PC3 sobem os nós 3 e 4: `./subir-no.sh 3,4 <ip>`) | `besu-rede/docker-compose.local.yml`: os 4 num só computador, IPs internos `172.30.0.11–14`; RPC no host em `:8541`–`:8544` |
 | Servidor da empresa | `docker-compose.empresa.yml`: **um por computador** (`EMPRESA_ID`, `PEERS`); portas `65432` (clientes) e `8080` (entre empresas) | `docker-compose.yml`: as 3 empresas num computador; portas do host `65431–65433` e `8081–8083` |
