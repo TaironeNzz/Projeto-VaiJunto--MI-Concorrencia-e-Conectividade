@@ -314,7 +314,7 @@ Preparação (uma vez):
 npm install && npm run compile
 make deps          # só no Ubuntu: bibliotecas em C que o e2e precisa
 ```
-Terminal 1 (deixe rodando):
+Terminal 1 (deixe rodando em um terminal e execute os testes em outro terminal):
 ```bash
 npx hardhat node   # Para cada teste reinicie o hardhat para iniciar com o nó limpo
 ```
