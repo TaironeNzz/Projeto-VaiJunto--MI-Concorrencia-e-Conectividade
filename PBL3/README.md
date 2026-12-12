@@ -447,7 +447,7 @@ node scripts/auditar.js saldo 0x<carteira>
 node scripts/auditar.js verificar
 ```
 
-**A7. Provocar falhas** (o que o tutor pede na arguição):
+**A7. Provocar falhas**:
 ```bash
 docker stop besu-no4 && docker start besu-no4          # um validador cai e volta
 docker kill empresa2 && docker start empresa2           # uma empresa cai e volta
