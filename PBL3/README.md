@@ -307,6 +307,34 @@ o **Besu real** em contêineres. Use um node novo a cada execução do e2e. O no
 zero** (o projeto assume gás zero): `networks.hardhat.initialBaseFeePerGas: 0` no `hardhat.config.js`, senão as
 transações assinadas com `maxFeePerGas=0` são recusadas.
 
+Segue abaixo um como executar os testes:
+
+Preparação (uma vez):
+```bash
+npm install && npm run compile
+make deps          # só no Ubuntu: bibliotecas em C que o e2e precisa
+```
+Terminal 1 (deixe rodando):
+```bash
+npx hardhat node   # Para cada teste reinicie o hardhat para iniciar com o nó limpo
+```
+Teste de contratos:
+```bash
+npm run test:contratos
+```
+Teste ponta a ponta com os servidores em C:
+```bash
+npm run test:e2e
+```
+Teste do codificador ABI em C:
+```bash
+npm run test:abi
+```
+Teste de rede Besu real em Docker (13 verificações):
+```bash
+npm run test:rede   # Não precisa do hardhat node, mas a porta 8545 não pode ser a mesma.
+```
+
 ## 11. Emulação (Docker, computadores distintos)
 
 Cada **nó Besu** e cada **servidor de empresa** roda em um contêiner Docker. O mesmo código roda em dois arranjos,
