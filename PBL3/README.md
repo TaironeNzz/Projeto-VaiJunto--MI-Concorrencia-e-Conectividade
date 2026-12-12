@@ -307,7 +307,7 @@ o **Besu real** em contêineres. Use um node novo a cada execução do e2e. O no
 zero** (o projeto assume gás zero): `networks.hardhat.initialBaseFeePerGas: 0` no `hardhat.config.js`, senão as
 transações assinadas com `maxFeePerGas=0` são recusadas.
 
-Segue abaixo um como executar os testes:
+Segue abaixo um guia para executar os testes:
 
 Preparação (uma vez):
 ```bash
